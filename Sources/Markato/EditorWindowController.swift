@@ -257,6 +257,11 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         NotificationCenter.default.addObserver(self,selector:#selector(contentResized(_:)),name:NSView.frameDidChangeNotification,object:content)
         NotificationCenter.default.addObserver(self,selector:#selector(applicationDidResignActive(_:)),
             name:NSApplication.didResignActiveNotification,object:NSApp)
+        source.textSelected={ [weak self] in self?.preview.previewView.clearSelection() }
+        preview.previewView.textSelected={ [weak self] in
+            guard let source=self?.source,source.selection.length>0 else{return}
+            source.textView.setSelectedRange(NSRange(location:source.selection.location,length:0))
+        }
         preview.openLink={ [weak self] href in
             Task { [weak self] in await self?.followLink(href) }
         }

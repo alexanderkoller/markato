@@ -143,6 +143,11 @@ final class SourceTextView:NSTextView {
         owner?.prepareForUserInteraction()
         super.mouseDown(with:event)
     }
+    override func setSelectedRanges(_ ranges:[NSValue],affinity:NSSelectionAffinity,stillSelecting:Bool) {
+        super.setSelectedRanges(ranges,affinity:affinity,stillSelecting:stillSelecting)
+        // AppKit defers textViewDidChangeSelection until the drag ends.
+        if stillSelecting,selectedRange().length>0 {owner?.textSelected?()}
+    }
     override func insertText(_ insertString:Any,replacementRange:NSRange) {
         // AppKit otherwise uses the editor-wide typing attributes for direct
         // insertText calls. Seed the transaction from the replaced/adjacent
@@ -222,6 +227,7 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
     private var measuredWidth:CGFloat = -1
     var viewportChanged:((NSRange)->Void)?
     var scrollGestureChanged:((Bool)->Void)?
+    var textSelected:(()->Void)?
     var geometryChanged:(()->Void)?
     var scrollOverflow:((NSEvent)->Bool)?
     var navigationRequested:((Int)->Void)?
@@ -1598,6 +1604,7 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
         geometryChanged?();notifyViewport();applyDeferredHighlights()
     }
     func textViewDidChangeSelection(_ notification:Notification) {
+        if selection.length>0 {textSelected?()}
         // AppKit can announce selection inside a still-open native text batch.
         DispatchQueue.main.async { [weak self] in self?.notifyViewport() }
     }

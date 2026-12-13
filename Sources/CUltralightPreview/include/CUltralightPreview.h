@@ -81,6 +81,8 @@ char* astra_ul_surface_link_at(AstraULSurface* surface, double x, double y);
 bool astra_ul_surface_link_rect_at(AstraULSurface* surface, double x, double y,
                                    double* rect_x, double* rect_y,
                                    double* width, double* height);
+bool astra_ul_surface_has_selection(AstraULSurface* surface);
+void astra_ul_surface_clear_selection(AstraULSurface* surface);
 char* astra_ul_surface_selected_text(AstraULSurface* surface);
 char* astra_ul_surface_text(AstraULSurface* surface);
 size_t astra_ul_surface_selector_count(AstraULSurface* surface, const char* selector);

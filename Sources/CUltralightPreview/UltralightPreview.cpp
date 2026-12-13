@@ -675,6 +675,14 @@ bool astra_ul_surface_link_rect_at(AstraULSurface* surface, double x, double y,
   return true;
 }
 
+bool astra_ul_surface_has_selection(AstraULSurface* surface) {
+  return surface && surface->ready && !surface->document.getSelection().isCollapsed();
+}
+
+void astra_ul_surface_clear_selection(AstraULSurface* surface) {
+  if (surface && surface->ready) surface->document.getSelection().removeAllRanges();
+}
+
 char* astra_ul_surface_selected_text(AstraULSurface* surface) {
   if (!surface) return nullptr;
   return copy_string(surface->document.getSelection().toString());

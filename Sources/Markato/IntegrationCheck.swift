@@ -1640,6 +1640,14 @@ import PDFKit
         send(.leftMouseDown,1)
         for offset in 2...120 {send(.leftMouseDragged,CGFloat(offset))}
         send(.leftMouseUp,120)
+        guard let copy=NSApp.mainMenu?.item(withTitle:"Edit")?.submenu?.item(withTitle:"Copy") else {
+            fail("Missing Edit → Copy")
+        }
+        // The offscreen test window can have a first responder without being the app's key window.
+        check(copy.keyEquivalent=="c" && copy.keyEquivalentModifierMask == .command &&
+            copy.action == #selector(NSText.copy(_:)) && copy.target == nil &&
+            window.firstResponder === web && web.responds(to:copy.action),
+            "Preview selection must receive the standard Copy action")
         let selected=web.debugSelectedText
         check(selected==paragraph,"Preview selection ended at \(selected.debugDescription)")
     }
@@ -1655,6 +1663,30 @@ import PDFKit
             wait(500,{preview.lastRevision==document.revision && !preview.isShowingLoadingState &&
                 preview.previewView.debugText.contains(text)},"Single-block preview did not settle",completion)
         }
+        func verifyPanelSelections(_ paragraph:String,_ completion:@escaping()->Void) {
+            let web=preview.previewView,source=controller.source.textView
+            let range=NSRange(location:document.source.count-paragraph.utf16.count,length:3)
+            source.setSelectedRange(range)
+            verifyPreviewSelection(web,paragraph:paragraph)
+            wait(500,{source.selectedRange().length==0},"Preview did not clear source selection") {
+                check(web.debugSelectedText==paragraph,"Preview lost its selection")
+                source.window?.makeFirstResponder(source)
+                source.setSelectedRange(NSRange(location:range.location,length:0),affinity:.downstream,stillSelecting:true)
+                check(web.debugSelectedText==paragraph,"A source caret cleared the preview selection")
+                source.setSelectedRange(range,affinity:.downstream,stillSelecting:true)
+                check(web.debugSelectedText.isEmpty,"Source drag did not clear preview before mouse-up")
+                source.setSelectedRange(range,affinity:.downstream,stillSelecting:false)
+                // Switch back before the renderer's queued selection callbacks run.
+                verifyPreviewSelection(web,paragraph:paragraph)
+                source.window?.makeFirstResponder(source)
+                source.setSelectedRange(NSRange(location:range.location,length:2))
+                DispatchQueue.main.async {
+                    check(source.selectedRange().length==2 && web.debugSelectedText.isEmpty,
+                        "Delayed preview selection displaced the newer source selection")
+                    completion()
+                }
+            }
+        }
         wait(500,{preview.lastRevision==document.revision && !preview.isShowingLoadingState &&
             preview.preparedFragmentCount==0},"Fresh empty preview did not settle") {
             document.replace(NSRange(location:0,length:0),with:"# Heading")
@@ -1668,13 +1700,14 @@ import PDFKit
                     waitForText("Existing paragraph") {
                         @MainActor func typeNewParagraph(_ characters:[Character],_ index:Int=0) {
                             guard index<characters.count else {
-                                verifyPreviewSelection(preview.previewView,paragraph:String(characters))
-                                document.replace(NSRange(location:0,length:document.source.count),with:"")
-                                wait(500,{preview.lastRevision==document.revision && !preview.isShowingLoadingState &&
-                                    preview.preparedFragmentCount==0 && preview.previewView.debugText.isEmpty},
-                                    "Deleting all source did not clear the preview") {
-                                    print("EMPTY EDITS INTEGRATION PASSED: empty startup, single blocks, character-by-character new paragraph, and delete-all")
-                                    fflush(nil);_exit(EXIT_SUCCESS)
+                                verifyPanelSelections(String(characters)) {
+                                    document.replace(NSRange(location:0,length:document.source.count),with:"")
+                                    wait(500,{preview.lastRevision==document.revision && !preview.isShowingLoadingState &&
+                                        preview.preparedFragmentCount==0 && preview.previewView.debugText.isEmpty},
+                                        "Deleting all source did not clear the preview") {
+                                        print("EMPTY EDITS INTEGRATION PASSED: empty startup, single blocks, character-by-character new paragraph, and delete-all")
+                                        fflush(nil);_exit(EXIT_SUCCESS)
+                                    }
                                 }
                                 return
                             }

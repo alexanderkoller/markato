@@ -613,7 +613,7 @@ private final class HTMLRendererExecutor {
             return inputPaintResult()
         }
         func mouse(type:Int32,point:NSPoint,button:Int32,token:Int)
-            ->(paint:HTMLPreviewPaintResult?,hoveredCommentID:String?)? {
+            ->(paint:HTMLPreviewPaintResult?,hoveredCommentID:String?,hasSelection:Bool)? {
             guard let engine,request?.token==token else{return nil}
             astra_ul_surface_mouse(engine,type,Int32(point.x),Int32(point.y),button)
             let painted=astra_ul_surface_render(engine)
@@ -624,7 +624,13 @@ private final class HTMLRendererExecutor {
             // Mouse motion over the same glyph may only change hover state.
             // Avoid copying the surface when neither pixels nor layout changed.
             let changed=painted || astra_ul_surface_dirty_count(engine)>0
-            return (changed ? inputPaintResult():nil,id)
+            return (changed ? inputPaintResult():nil,id,button==1 && astra_ul_surface_has_selection(engine))
+        }
+        func clearSelection(token:Int)->HTMLPreviewPaintResult? {
+            guard let engine,request?.token==token,astra_ul_surface_has_selection(engine) else{return nil}
+            astra_ul_surface_clear_selection(engine)
+            _ = astra_ul_surface_render(engine)
+            return inputPaintResult()
         }
         func setCommentHover(_ id:String?,token:Int)->HTMLPreviewPaintResult? {
             guard let engine,request?.token==token else{return nil}
@@ -1032,6 +1038,9 @@ private struct HorizontalWheel {
     public var engineReady:(()->Void)?
     public var resourceFrame:((HTMLPreviewFrame)->Void)?
     public var scrollApplied:((NSPoint)->Void)?
+    public var textSelected:(()->Void)?
+    private var selectionGeneration=0
+    private var mayHaveSelection=false
     public var commentHovered:((String?)->Void)?
     public private(set) var isEngineReady=false
     public private(set) var hasUncommittedPresentation=false
@@ -1402,17 +1411,30 @@ private struct HorizontalWheel {
         let offset=paintedOffsetY,hit=NSPoint(x:point.x,y:point.y-offset)
         let hover=event.type == .mouseMoved && describeLink != nil
         let generation=hoverGeneration
+        let selectionID=selectionGeneration
+        if button==1 {mayHaveSelection=true}
         renderer.async(motionButton:type==0 ? button:nil) { [weak self] state in
             let result=state.mouse(type:type,point:hit,button:button,token:token)
             let link=hover ? state.link(at:hit,token:token):nil
             DispatchQueue.main.async {
                 guard let self,let result,self.committedToken==token else{return}
                 if let paint=result.paint {self.publish(paint,token:token)}
+                if result.hasSelection,self.selectionGeneration==selectionID {self.textSelected?()}
                 self.commentHovered?(result.hoveredCommentID)
                 if hover,self.hoverGeneration==generation,!self.hasUncommittedPresentation {
                     self.updateLinkHover(link.map{($0.0,$0.1.offsetBy(dx:0,dy:offset))},at:point)
                 }
             }
+        }
+    }
+    public func clearSelection() {
+        guard mayHaveSelection,let token=committedToken else{return}
+        mayHaveSelection=false
+        // Ignore mouse callbacks still in flight when the source took the selection.
+        selectionGeneration += 1
+        renderer.async { [weak self] state in
+            guard let paint=state.clearSelection(token:token) else{return}
+            DispatchQueue.main.async {self?.publish(paint,token:token)}
         }
     }
     public func setHoveredCommentID(_ id:String?) {
@@ -1498,15 +1520,15 @@ private struct HorizontalWheel {
     }
     public override func rightMouseUp(with event:NSEvent) {fireMouse(event,type:2,button:3)}
     public override func menu(for event:NSEvent)->NSMenu? {
-        let menu=NSMenu(),copy=NSMenuItem(title:"Copy",action:#selector(copySelection(_:)),keyEquivalent:"")
+        let menu=NSMenu(),copy=NSMenuItem(title:"Copy",action:#selector(NSText.copy(_:)),keyEquivalent:"")
         copy.target=self;menu.addItem(copy);return menu
     }
-    @objc private func copySelection(_ sender:Any?) {
+    @objc(copy:) private func copySelection(_ sender:Any?) {
         guard let token=committedToken,!hasUncommittedPresentation else{return}
         renderer.async {state in
             let value=state.selectedText(token:token)
             DispatchQueue.main.async {
-                guard let value else{return}
+                guard let value,!value.isEmpty else{return}
                 NSPasteboard.general.clearContents();NSPasteboard.general.setString(value,forType:.string)
             }
         }
