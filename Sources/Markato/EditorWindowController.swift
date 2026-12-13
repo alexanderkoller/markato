@@ -409,7 +409,7 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
             // destination. It may finish after the user has already scrolled;
             // treating it as one would reacquire the edit viewport and pull
             // the preview back to the comment record.
-            if editWasVisible && !self.synchronizingCommentRecord && !self.insertingCommentRecord {
+            if !document.applyingDiskEdit && editWasVisible && !self.synchronizingCommentRecord && !self.insertingCommentRecord {
                 #if DEBUG
                 let navigationWork=TimingDiagnostics.shared.begin("editor.edit.navigation")
                 #endif
@@ -496,6 +496,7 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
     func windowDidEndLiveResize(_ notification:Notification) {finishViewportResize()}
     func windowWillClose(_ notification:Notification) {
         finishCommentPopover(save:true)
+        diskPopover.close()
         isClosed=true;pendingViewport=nil;openingRequested=false
         cancelParseRetry()
         source.viewportChanged=nil;source.geometryChanged=nil;source.sourceClicked=nil
@@ -1362,14 +1363,115 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         guard common>0 else{return image.absoluteString}
         return (Array(repeating:"..",count:base.count-common)+Array(target.dropFirst(common))).joined(separator:"/")
     }
+    override func setDocumentEdited(_ dirtyFlag:Bool) {
+        let changed=isWindowLoaded && window?.isDocumentEdited != dirtyFlag
+        super.setDocumentEdited(dirtyFlag)
+        if changed {synchronizeWindowTitleWithDocumentName()}
+    }
+
+    override func windowTitle(forDocumentDisplayName displayName:String)->String {
+        let title=super.windowTitle(forDocumentDisplayName:displayName)
+        return isWindowLoaded && window?.isDocumentEdited == true ? title+" — Edited":title
+    }
+
+    private static let warningItem=NSToolbarItem.Identifier("MarkatoDiskWarning")
+    private let diskPopover=NSPopover()
+
+    func displayDiskWarning(_ warning:MarkdownDocument.DiskWarning?) {
+        diskPopover.close()
+        guard !isClosed,let toolbar=window?.toolbar else{return}
+        if let index=toolbar.items.firstIndex(where:{$0.itemIdentifier==Self.warningItem}) {
+            toolbar.removeItem(at:index)
+        }
+        if warning != nil {toolbar.insertItem(withItemIdentifier:Self.warningItem,at:toolbar.items.count)}
+    }
+
+    private func diskWarningItem()->NSToolbarItem? {
+        guard let warning=(document as? MarkdownDocument)?.warning else{return nil}
+        let item=NSToolbarItem(itemIdentifier:Self.warningItem)
+        let button=NSButton(title:warning.rawValue,target:self,action:#selector(showDiskWarning(_:)))
+        button.image=NSImage(systemSymbolName:"exclamationmark.triangle.fill",accessibilityDescription:nil)
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .toolbar
+        button.showsBorderOnlyWhileMouseInside=true
+        button.contentTintColor = .systemOrange
+        let ink=NSColor(name:nil) { appearance in
+            appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua
+                ? .systemYellow:NSColor(srgbRed:0.46,green:0.28,blue:0,alpha:1)
+        }
+        let label=NSMutableAttributedString(string:warning.rawValue+" ",
+            attributes:[.foregroundColor:ink,.font:NSFont.systemFont(ofSize:13,weight:.medium)])
+        let arrow=NSTextAttachment()
+        arrow.image=NSImage(systemSymbolName:"chevron.down",accessibilityDescription:nil)?
+            .withSymbolConfiguration(.init(pointSize:10,weight:.semibold))
+        arrow.bounds=NSRect(x:0,y:1,width:10,height:10)
+        label.append(NSAttributedString(attachment:arrow))
+        button.attributedTitle=label
+        button.setAccessibilityLabel(warning.rawValue)
+        button.toolTip="Show file options"
+        button.sizeToFit()
+        item.label=warning.rawValue
+        item.view=button
+        item.autovalidates=false
+        item.isEnabled=true
+        return item
+    }
+
+    @objc func showDiskWarning(_ sender:NSButton) {
+        if diskPopover.isShown {diskPopover.close();return}
+        guard let warning=(document as? MarkdownDocument)?.warning else{return}
+        let heading:String,body:String
+        switch warning {
+        case .changed:
+            heading="This file changed on disk."
+            body="You have unsaved edits. Reloading will discard them."
+        case .missing:
+            heading="This file was deleted."
+            body="Your text is still open. Save a copy to keep it."
+        case .unreadable:
+            heading="This file couldn’t be read."
+            body="Your text is still open. Check the file’s permissions and encoding, or save a copy."
+        }
+        let title=NSTextField(labelWithString:heading)
+        title.font = .boldSystemFont(ofSize:13)
+        let message=NSTextField(wrappingLabelWithString:body)
+        message.preferredMaxLayoutWidth=274
+        let action=NSButton(title:warning == .changed ? "Reload…":"Save As…",
+            target:self,action:#selector(resolveDiskWarning))
+        let keep=NSButton(title:"Keep Editing",target:self,action:#selector(hideDiskWarning))
+        let buttons=NSStackView(views:[action,keep])
+        buttons.distribution = .fillEqually
+        let stack=NSStackView(views:[title,message,buttons])
+        stack.orientation = .vertical;stack.alignment = .leading
+        stack.edgeInsets=NSEdgeInsets(top:16,left:16,bottom:16,right:16)
+        stack.setCustomSpacing(14,after:message)
+        message.widthAnchor.constraint(equalToConstant:274).isActive=true
+        buttons.widthAnchor.constraint(equalTo:message.widthAnchor).isActive=true
+        let controller=NSViewController()
+        controller.view=stack
+        stack.frame.size=stack.fittingSize
+        diskPopover.contentViewController=controller
+        diskPopover.behavior = .transient
+        diskPopover.show(relativeTo:sender.bounds,of:sender,preferredEdge:.minY)
+    }
+
+    @objc private func hideDiskWarning() {diskPopover.close()}
+    @objc private func resolveDiskWarning() {
+        diskPopover.close()
+        guard let document=document as? MarkdownDocument else{return}
+        if document.warning == .changed {document.confirmReload()}
+        else {document.saveAs(nil)}
+    }
+
     func toolbarAllowedItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier] {
-        [Self.sidebarToolbarItem]
+        [Self.sidebarToolbarItem,.flexibleSpace,Self.warningItem]
     }
     func toolbarDefaultItemIdentifiers(_ toolbar:NSToolbar)->[NSToolbarItem.Identifier] {
-        [Self.sidebarToolbarItem]
+        [Self.sidebarToolbarItem,.flexibleSpace]
     }
     func toolbar(_ toolbar:NSToolbar,itemForItemIdentifier identifier:NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag:Bool)->NSToolbarItem? {
+        if identifier==Self.warningItem {return diskWarningItem()}
         guard identifier==Self.sidebarToolbarItem else{return nil}
         let item=NSToolbarItem(itemIdentifier:identifier)
         item.isNavigational=true;item.autovalidates=false;item.isEnabled=true

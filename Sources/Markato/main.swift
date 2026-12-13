@@ -227,6 +227,13 @@ func exportProfileRecording(_ path:UnsafePointer<CChar>) {
             #if DEBUG
             if checking {document.windowControllers.first?.window?.setFrameOrigin(NSPoint(x:-10000,y:0))}
             document.showWindows()
+            if CommandLine.arguments.contains("--integration-disk") {
+                Task { @MainActor in
+                    do {try await DiskWatchCheck.run(document);exit(0)}
+                    catch {fatalError("Disk check failed: \(error)")}
+                }
+                return
+            }
             if CommandLine.arguments.contains("--integration-test") { DispatchQueue.main.asyncAfter(deadline:.now()+1) { IntegrationCheck.run(document) } }
             if CommandLine.arguments.contains("--smoke-test") {
                 let collapsed=CommandLine.arguments.contains("--smoke-sidebar-collapsed")
