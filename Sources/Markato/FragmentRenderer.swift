@@ -379,6 +379,7 @@ private struct PendingPreviewFrame {
         view.resourceFrame={ [weak self] frame in self?.receiveResourceFrame(frame) }
         view.scrollApplied={ [weak self] point in self?.surface.applyPaintedScroll(point.y) }
         view.verticalWheel={ [weak self] event in self?.handleVerticalScroll(event) }
+        view.horizontalLineScroll={ [weak self] in self?.source?.verticalLineScroll ?? 10 }
         view.openURL={ [weak self,weak view] url,anchor in
             if url.scheme?.lowercased()=="markato-comment" {
                 let prefix="markato-comment:"

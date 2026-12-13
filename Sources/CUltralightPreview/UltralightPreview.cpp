@@ -619,10 +619,20 @@ char* astra_ul_surface_hovered_comment_id(AstraULSurface* surface) {
 void astra_ul_surface_horizontal_scroll(AstraULSurface* surface, int delta_x,
                                         int x, int y) {
   if (!surface) return;
+  auto block = surface->document.elementFromPoint(x, y).closest("pre");
+  if (block) {
+    // Apply the accumulated distance synchronously to this block. A wheel
+    // event can otherwise still be pending when we capture the surface.
+    const double left = block.scrollLeft;
+    block.scrollLeft = left - delta_x;
+    return;
+  }
   ScrollEvent event;
   event.type = ScrollEvent::kType_ScrollByPixel;
   event.delta_x = delta_x; event.delta_y = 0; event.x = x; event.y = y;
   surface->view->FireScrollEvent(event);
+  // Keep the existing event dispatch cycle for other overflow containers.
+  // The caller checks for dirty pixels after the event has settled.
   surface->render();
 }
 

@@ -623,7 +623,8 @@ private final class HTMLRendererExecutor {
         func horizontalScroll(_ delta:Int32,point:NSPoint,token:Int)->HTMLPreviewPaintResult? {
             guard let engine,request?.token==token else{return nil}
             astra_ul_surface_horizontal_scroll(engine,delta,Int32(point.x),Int32(point.y))
-            _ = astra_ul_surface_render(engine);return inputPaintResult()
+            guard astra_ul_surface_render(engine) || astra_ul_surface_dirty_count(engine)>0 else{return nil}
+            return inputPaintResult()
         }
         func mouse(type:Int32,point:NSPoint,button:Int32,token:Int)
             ->(paint:HTMLPreviewPaintResult?,hoveredCommentID:String?)? {
@@ -965,9 +966,28 @@ private final class HTMLRendererExecutor {
     }
 }
 
+/// Ultralight accepts integer pixel distances. Preserve subpixel motion
+/// between events at the same hit point, including across display updates.
+private struct HorizontalWheel {
+    private var target:NSPoint?
+    private var remainder:CGFloat=0
+
+    mutating func pixels(_ delta:CGFloat,precise:Bool,line:CGFloat,at point:NSPoint)->Int32 {
+        if target != point {target=point;remainder=0}
+        let distance=remainder + delta * (precise ? 1:line)
+        guard distance.isFinite else{return 0}
+        if distance>=CGFloat(Int32.max) {remainder=0;return .max}
+        if distance<=CGFloat(Int32.min) {remainder=0;return .min}
+        let whole=Int32(distance)
+        remainder=distance-CGFloat(whole)
+        return whole
+    }
+}
+
 /// AppKit display and input forwarding only. It owns no Ultralight object.
 @MainActor public final class HTMLPreviewView:NSView {
     public var verticalWheel:((NSEvent)->Void)?
+    public var horizontalLineScroll:()->CGFloat={10}
     public var openURL:((URL,NSRect)->Void)?
     public var engineReady:(()->Void)?
     public var resourceFrame:((HTMLPreviewFrame)->Void)?
@@ -998,6 +1018,10 @@ private final class HTMLRendererExecutor {
     public var debugPixelBytes:Int {pixels.count}
     #endif
     private var horizontalGesture:Bool?
+    private var horizontalWheel=HorizontalWheel()
+    private var pendingHorizontal:(token:Int,point:NSPoint,delta:Int32)?
+    private var horizontalScheduled=false
+    private var horizontalInFlight=0
     private var axisReset:DispatchWorkItem?
     private static let processRenderer=HTMLRendererExecutor(
         sdkRoot:sdkRoot.path,css:HTMLPreviewResources.stylesheet,imageLoadDelay:imageLoadDelay)
@@ -1017,6 +1041,11 @@ private final class HTMLRendererExecutor {
     public var debugScrollPublished:((NSPoint)->Void)?
     public var debugScrollSettled:((NSPoint)->Void)?
     public var debugDidDraw:(()->Void)?
+    public private(set) var debugHorizontalBatches=0
+    public private(set) var debugHorizontalPaints=0
+    public func debugHorizontalWheel(_ delta:CGFloat,precise:Bool,at point:NSPoint) {
+        scrollHorizontal(delta,precise:precise,at:point)
+    }
     private var debugFailsNextPresentation=false
     #endif
 
@@ -1045,6 +1074,8 @@ private final class HTMLRendererExecutor {
     }
 
     public func requestLayout(_ request:HTMLPreviewRenderRequest,completion:@escaping(HTMLPreviewLayout?)->Void) {
+        horizontalWheel=HorizontalWheel()
+        pendingHorizontal=nil
         viewportSize=request.viewportSize
         lastScrollTime=nil
         renderAheadPending=false
@@ -1260,22 +1291,63 @@ private final class HTMLRendererExecutor {
     public func debugRect(_ selector:String,containing text:String="")->NSRect? {elementRect(selector,containing:text)}
     #endif
 
+    private func flushHorizontal() {
+        guard let input=pendingHorizontal else{return}
+        pendingHorizontal=nil
+        horizontalInFlight += 1
+        renderer.async { [weak self] state in
+            let result=state.horizontalScroll(input.delta,point:input.point,token:input.token)
+            DispatchQueue.main.async {
+                guard let self else{return}
+                if let result {self.publish(result,token:input.token)}
+                #if DEBUG
+                self.debugHorizontalBatches += 1
+                if result != nil {self.debugHorizontalPaints += 1}
+                #endif
+                self.horizontalInFlight -= 1
+                if self.horizontalInFlight==0 {self.flushHorizontal()}
+            }
+        }
+    }
+    private func scrollHorizontal(_ distance:CGFloat,precise:Bool,at location:NSPoint) {
+        guard let token=committedToken,!hasUncommittedPresentation,distance != 0 else{return}
+        let point=NSPoint(x:location.x.rounded(.towardZero),y:location.y.rounded(.towardZero))
+        let delta=horizontalWheel.pixels(distance,precise:precise,line:horizontalLineScroll(),at:point)
+        guard delta != 0 else{return}
+        // Never merge across a hit target or reversal. At an overflow edge
+        // the first movement can be clamped, so opposite deltas do not cancel.
+        if let pending=pendingHorizontal,pending.token==token,pending.point==point,
+           (pending.delta>0)==(delta>0),!pending.delta.addingReportingOverflow(delta).overflow {
+            pendingHorizontal?.delta += delta
+        } else {
+            flushHorizontal()
+            pendingHorizontal=(token,point,delta)
+        }
+        // While a paint is in flight, accumulate further motion for its
+        // completion rather than queueing a surface copy for every event.
+        guard horizontalInFlight==0,!horizontalScheduled else{return}
+        horizontalScheduled=true
+        deliverOnMainRunLoop { [weak self] in
+            guard let self else{return}
+            self.horizontalScheduled=false
+            if self.horizontalInFlight==0 {self.flushHorizontal()}
+        }
+    }
     public override func scrollWheel(with event:NSEvent) {
         axisReset?.cancel();axisReset=nil
-        if event.phase.contains(.began) {horizontalGesture=nil}
+        if event.phase.contains(.began) {horizontalGesture=nil;horizontalWheel=HorizontalWheel()}
         let phased = !event.phase.isEmpty || !event.momentumPhase.isEmpty
         if phased,horizontalGesture==nil,event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
             horizontalGesture=abs(event.scrollingDeltaX)>abs(event.scrollingDeltaY)
         }
         if horizontalGesture ?? (abs(event.scrollingDeltaX)>abs(event.scrollingDeltaY)) {
-            if let token=committedToken,!hasUncommittedPresentation {
-                let point=convert(event.locationInWindow,from:nil),delta=Int32(event.scrollingDeltaX)
-                renderer.async { [weak self] state in
-                    let result=state.horizontalScroll(delta,point:point,token:token)
-                    DispatchQueue.main.async {self?.publish(result,token:token)}
-                }
-            }
-        } else {verticalWheel?(event)}
+            scrollHorizontal(event.scrollingDeltaX,precise:event.hasPreciseScrollingDeltas,
+                at:convert(event.locationInWindow,from:nil))
+        } else {
+            flushHorizontal()
+            horizontalWheel=HorizontalWheel()
+            verticalWheel?(event)
+        }
         if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) ||
             event.phase.contains(.cancelled) || !phased {horizontalGesture=nil}
         else if event.phase.contains(.ended) {
@@ -1284,6 +1356,7 @@ private final class HTMLRendererExecutor {
         }
     }
     private func fireMouse(_ event:NSEvent,type:Int32,button:Int32) {
+        flushHorizontal()
         guard let token=committedToken,!hasUncommittedPresentation else{return}
         let point=convert(event.locationInWindow,from:nil)
         renderer.async(motionButton:type==0 ? button:nil) { [weak self] state in

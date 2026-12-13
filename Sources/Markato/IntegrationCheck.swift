@@ -211,6 +211,9 @@ import PDFKit
         if CommandLine.arguments.contains("--integration-highlighting") {
             verifyHighlighting(controller,document:document);return
         }
+        if CommandLine.arguments.contains("--integration-horizontal-wheel") {
+            verifyHorizontalWheel(controller,document:document);return
+        }
         if CommandLine.arguments.contains("--integration-mermaid") {
             verifyMermaid(controller,document:document);return
         }
@@ -3230,6 +3233,61 @@ import PDFKit
             }
         }
     }
+    private static func verifyHorizontalWheel(_ controller:EditorWindowController,document:MarkdownDocument) {
+        let preview=controller.preview,web=preview.previewView
+        let text=["first","second"].map { label in
+            "```swift\nlet value = \"\(label)\(String(repeating:"0123456789",count:40))\"\n```"
+        }.joined(separator:"\n\n")
+        document.setInitialText(text)
+        func wait(_ remaining:Int,_ ready:@escaping()->Bool,_ completion:@escaping()->Void) {
+            guard remaining>0 else{fail("Horizontal wheel check timed out")}
+            if ready() {completion()}
+            else {DispatchQueue.main.asyncAfter(deadline:.now()+0.01){wait(remaining-1,ready,completion)}}
+        }
+        func left(_ label:String)->CGFloat {
+            guard let span=web.debugRect("code .syntax-string",containing:label) else{fail("Missing code span")}
+            return span.minX
+        }
+        wait(500,{preview.lastRevision==document.revision && !preview.hasPendingPresentation}) {
+            guard let first=web.debugRect("pre",containing:"first"),
+                  let second=web.debugRect("pre",containing:"second") else{fail("Missing wide code blocks")}
+            let a=NSPoint(x:first.midX,y:first.midY),b=NSPoint(x:second.midX,y:second.midY)
+            let x=left("first"),y=left("second"),origin=preview.clipOrigin
+            let initial=capture(web,rect:first).bytes
+            let line=controller.source.verticalLineScroll
+            web.debugHorizontalWheel(-1,precise:false,at:a)
+            wait(200,{web.debugHorizontalBatches>=1}) {
+                check(abs(x-left("first")-line)<1,"Horizontal line moved \(x-left("first")), expected \(line)")
+                check(web.debugHorizontalPaints==1 && capture(web,rect:first).bytes != initial,
+                    "Horizontal scroll did not update the displayed pixels")
+                for _ in 0..<40 {web.debugHorizontalWheel(-0.25,precise:true,at:a)}
+                web.debugHorizontalWheel(-20,precise:true,at:b)
+                wait(200,{web.debugHorizontalBatches>=3}) {
+                    check(web.debugHorizontalBatches==3 && abs(x-left("first")-line-10)<1 &&
+                        abs(y-left("second")-20)<1,"Lost or misdirected horizontal wheel input")
+                    web.debugHorizontalWheel(200,precise:true,at:a)
+                    web.debugHorizontalWheel(-4,precise:true,at:a)
+                    wait(200,{web.debugHorizontalBatches>=5}) {
+                        check(abs(x-left("first")-4)<1 && preview.clipOrigin==origin,
+                            "Reversal at the left edge moved the wrong distance or scrolled the document")
+                        let paints=web.debugHorizontalPaints
+                        web.debugHorizontalWheel(4,precise:true,at:a)
+                        wait(200,{web.debugHorizontalBatches>=6}) {
+                            check(abs(x-left("first"))<1 && web.debugHorizontalPaints==paints+1,
+                                "Returning to the left edge did not repaint")
+                            web.debugHorizontalWheel(4,precise:true,at:a)
+                            wait(200,{web.debugHorizontalBatches>=7}) {
+                                check(web.debugHorizontalPaints==paints+1,"Copied the bitmap at a stationary edge")
+                                print("HORIZONTAL WHEEL PASSED: line distance, pixels, fractional burst, separate targets, reversal and stationary edge")
+                                fflush(nil);_exit(EXIT_SUCCESS)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static func verifyHighlighting(_ controller:EditorWindowController,document:MarkdownDocument) {
         let preview=controller.preview
         let fixture=URL(fileURLWithPath:#filePath).deletingLastPathComponent()
