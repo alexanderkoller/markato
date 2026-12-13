@@ -258,10 +258,13 @@ private final class HTMLRendererExecutor {
         var rootWidth:CGFloat=0
         var rootHeight:CGFloat=0
         var pixelSize=(width:UInt32(0),height:UInt32(0),scale:CGFloat(1))
-        var pixelData=Data()
+        var mountedHTML=[String]()
         var paintedScrollPoint:NSPoint?
         var pendingScrollPoint:NSPoint?
         var committedPaintToken:Int?
+        #if DEBUG
+        var lastForcedPaintRevision:Int?
+        #endif
         var request:HTMLPreviewRenderRequest?
         var resourceStarted:Date?
         var delayedImagesReadyAt:Date?
@@ -280,6 +283,15 @@ private final class HTMLRendererExecutor {
 
         func layout(_ request:HTMLPreviewRenderRequest)->HTMLPreviewLayout? {
             guard let engine else{return nil}
+            // A source revision can have identical rendered output (for
+            // example a trailing space). Compare the bounded mounted window,
+            // including resolved assets, rather than guessing from the edit.
+            var unchanged=rendersAhead && committedPaintToken==nil && paintedScrollPoint != nil &&
+                pendingScrollPoint==nil && !needsResourceTicks && self.request?.fontSize==request.fontSize &&
+                self.request?.viewportSize==request.viewportSize && self.request?.scale==request.scale &&
+                mountedHTML.count==request.entries.count && entries.count==request.entries.count
+            var nextHTML=[String]()
+            if rendersAhead {nextHTML.reserveCapacity(request.entries.count)}
             self.request=request
             let scale=max(1,request.scale)
             let width=UInt32(max(1,ceil(request.viewportSize.width*scale)))
@@ -294,7 +306,7 @@ private final class HTMLRendererExecutor {
             let entriesWork=TimingDiagnostics.shared.begin("renderer.layout.entries")
             #endif
             astra_ul_surface_begin_update(engine,request.entries.count,request.fontSize)
-            for entry in request.entries {
+            for (index,entry) in request.entries.enumerated() {
                 guard let html=entry.fragment.html else {
                     #if DEBUG
                     TimingDiagnostics.shared.end(entriesWork)
@@ -302,6 +314,14 @@ private final class HTMLRendererExecutor {
                     return nil
                 }
                 let prepared=assets.prepare(html,baseURL:request.baseURL)
+                if rendersAhead {
+                    if unchanged {
+                        let old=entries[index]
+                        unchanged=old.id==entry.id && (old.fragment.from==0)==(entry.fragment.from==0) &&
+                            mountedHTML[index].utf8.elementsEqual(prepared.utf8)
+                    }
+                    nextHTML.append(prepared)
+                }
                 entry.id.withCString {id in prepared.withCString {body in
                     astra_ul_surface_add_entry(engine,id,body,entry.fragment.from==0)
                 }}
@@ -321,6 +341,7 @@ private final class HTMLRendererExecutor {
                 "removedBlocks":Double(previousIDs.subtracting(nextIDs).count)])
             #endif
             guard committed else{return nil}
+            mountedHTML=nextHTML
             committedPaintToken=request.token
             entries=request.entries;entryIDs=request.entries.map(\.id)
             #if DEBUG
@@ -332,7 +353,11 @@ private final class HTMLRendererExecutor {
                 "mountedBlocks":Double(request.entries.count)])
             #endif
             guard updatedGeometry else{return nil}
-            _=drainDirtyIDs()
+            let dirty=drainDirtyIDs()
+            // Commit already advanced the renderer. Do not poll for dirty
+            // pixels that cannot appear on an unchanged, settled surface.
+            // Capture still checks for scroll movement and reads live pixels.
+            if unchanged && dirty.isEmpty && !needsResourceTicks {committedPaintToken=nil}
             if astra_ul_surface_pending_resource_count(engine)>0 {
                 let now=Date();resourceStarted=now
                 delayedImagesReadyAt=imageLoadDelay>0 ? now.addingTimeInterval(imageLoadDelay):nil
@@ -352,11 +377,12 @@ private final class HTMLRendererExecutor {
             guard let engine,let request,request.token==token else{return nil}
             let mustPaint=committedPaintToken==token
             #if DEBUG
+            if mustPaint {lastForcedPaintRevision=request.revision}
             let paintWork=TimingDiagnostics.shared.begin("renderer.capture.paint")
             #endif
             scrollAndRender(engine,to:point,forcePaint:mustPaint)
             #if DEBUG
-            TimingDiagnostics.shared.end(paintWork,values:["revision":Double(request.revision)])
+            TimingDiagnostics.shared.end(paintWork,values:["revision":Double(request.revision),"forced":mustPaint ? 1:0])
             let geometryWork=TimingDiagnostics.shared.begin("renderer.capture.geometry")
             #endif
             let dirty=drainDirtyIDs()
@@ -373,7 +399,7 @@ private final class HTMLRendererExecutor {
             let bitmap=makeBitmap()
             #if DEBUG
             TimingDiagnostics.shared.end(bitmapWork,values:["revision":Double(request.revision),
-                "pixelBytes":Double(pixelData.count)])
+                "pixelBytes":Double(bitmap?.pixels.count ?? 0)])
             #endif
             guard let bitmap else{return nil}
             if mustPaint {committedPaintToken=nil}
@@ -603,12 +629,15 @@ private final class HTMLRendererExecutor {
             ->(paint:HTMLPreviewPaintResult?,hoveredCommentID:String?)? {
             guard let engine,request?.token==token else{return nil}
             astra_ul_surface_mouse(engine,type,Int32(point.x),Int32(point.y),button)
-            _ = astra_ul_surface_render(engine)
+            let painted=astra_ul_surface_render(engine)
             let id:String?
             if let raw=astra_ul_surface_hovered_comment_id(engine) {
                 id=String(cString:raw);astra_ul_string_free(raw)
             } else {id=nil}
-            return (inputPaintResult(),id)
+            // Mouse motion over the same glyph may only change hover state.
+            // Avoid copying the surface when neither pixels nor layout changed.
+            let changed=painted || astra_ul_surface_dirty_count(engine)>0
+            return (changed ? inputPaintResult():nil,id)
         }
         func setCommentHover(_ id:String?,token:Int)->HTMLPreviewPaintResult? {
             guard let engine,request?.token==token else{return nil}
@@ -652,7 +681,9 @@ private final class HTMLRendererExecutor {
             guard let engine else{return nil}
             let count=astra_ul_surface_pixel_bytes(engine)
             guard count>0 else{return nil}
-            var pixels=pixelData.count==count ? pixelData:Data(count:count)
+            // The previous image owns its bytes. Mutating a shared Data
+            // copies the entire old surface just before we overwrite it.
+            var pixels=Data(count:count)
             var width:UInt32=0,height:UInt32=0,stride:UInt32=0
             let copied=pixels.withUnsafeMutableBytes {bytes in
                 astra_ul_surface_copy_pixels(engine,bytes.baseAddress,count,&width,&height,&stride)
@@ -662,7 +693,6 @@ private final class HTMLRendererExecutor {
             guard let image=CGImage(width:Int(width),height:Int(height),bitsPerComponent:8,bitsPerPixel:32,
                 bytesPerRow:Int(stride),space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:info,
                 provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent) else{return nil}
-            pixelData=pixels
             let scale=max(1,pixelSize.scale)
             return HTMLPreviewBitmap(pixels:pixels,image:image,
                 size:NSSize(width:CGFloat(width)/scale,height:CGFloat(height)/scale))
@@ -697,6 +727,7 @@ private final class HTMLRendererExecutor {
             let presentationToken:Int?
             let run:(ThreadState)->Void
             let cancel:()->Void
+            var motionButton:Int32?=nil
         }
         struct MeasurementTask {
             let revision:Int
@@ -781,7 +812,13 @@ private final class HTMLRendererExecutor {
             }
         }
         func enqueue(_ task:QueuedTask) {
-            condition.lock();tasks.append(task);condition.signal();condition.unlock()
+            condition.lock()
+            // Only replace adjacent motion. Mouse down/up, selection reads
+            // and presentation tasks must keep their order in the queue.
+            if let button=task.motionButton,tasks.last?.motionButton==button {
+                tasks[tasks.count-1]=task
+            } else {tasks.append(task)}
+            condition.signal();condition.unlock()
         }
         func enqueueMeasurement(_ task:MeasurementTask) {
             condition.lock();measurementTasks.append(task);condition.signal();condition.unlock()
@@ -867,8 +904,8 @@ private final class HTMLRendererExecutor {
         }
     }
     var resourceFrame:((HTMLPreviewFrame)->Void)? {get{queue.resourceFrame} set{queue.resourceFrame=newValue}}
-    func async(_ task:@escaping(ThreadState)->Void) {
-        queue.enqueue(.init(presentationToken:nil,run:task,cancel:{}))
+    func async(motionButton:Int32?=nil,_ task:@escaping(ThreadState)->Void) {
+        queue.enqueue(.init(presentationToken:nil,run:task,cancel:{},motionButton:motionButton))
     }
     func asyncMeasured(_ name:String,revision:Int,token:Int,_ task:@escaping(ThreadState)->Void) {
         #if DEBUG
@@ -951,6 +988,7 @@ private final class HTMLRendererExecutor {
     private var scrollGeneration=0
     private var viewportSize:NSSize = .zero
     private var desiredScrollPoint:NSPoint = .zero
+    private var lastScrollTime:TimeInterval?
     private var bufferedOrigin:CGFloat=0
     private var renderAheadPending=false
     public var paintedSize:NSSize {imageSize}
@@ -1008,6 +1046,7 @@ private final class HTMLRendererExecutor {
 
     public func requestLayout(_ request:HTMLPreviewRenderRequest,completion:@escaping(HTMLPreviewLayout?)->Void) {
         viewportSize=request.viewportSize
+        lastScrollTime=nil
         renderAheadPending=false
         #if DEBUG
         if debugFailsNextPresentation {debugFailsNextPresentation=false;completion(nil);return}
@@ -1124,6 +1163,10 @@ private final class HTMLRendererExecutor {
     /// Cached pixels move synchronously; refill only as the viewport approaches
     /// either edge. One in-flight refill coalesces input to the latest position.
     public func scroll(to point:NSPoint) {
+        let delta=point.y-desiredScrollPoint.y
+        let now=ProcessInfo.processInfo.systemUptime
+        let elapsed=lastScrollTime.map{now-$0}
+        if delta != 0 {lastScrollTime=now}
         desiredScrollPoint=point
         guard let token=committedToken,!hasUncommittedPresentation else{return}
         let height=max(1,viewportSize.height)
@@ -1132,9 +1175,15 @@ private final class HTMLRendererExecutor {
         #if DEBUG
         if covered {debugRenderAheadHits += 1;debugScrollPublished?(point)}
         #endif
-        let needsBefore=bufferedOrigin>0 && top<height/2
+        // Keep the three-viewport buffer. At high speed, start its refill
+        // earlier on the leading edge, leaving time for a slow paint.
+        let lead:CGFloat
+        if let elapsed,elapsed>0,elapsed<0.05 {
+            lead=min(height*0.8,max(height/2,abs(delta)*0.065/CGFloat(elapsed)))
+        } else {lead=height/2}
+        let needsBefore=bufferedOrigin>0 && top<(delta<0 ? lead:height/2)
         let atEnd=bufferedOrigin+imageSize.height >= (committedGeometry?.height ?? .greatestFiniteMagnitude)-1
-        let needsAfter = !atEnd && bottom<height/2
+        let needsAfter = !atEnd && bottom<(delta>0 ? lead:height/2)
         guard !covered || needsBefore || needsAfter else {
             #if DEBUG
             debugScrollSettled?(point)
@@ -1198,6 +1247,11 @@ private final class HTMLRendererExecutor {
         guard let token=committedToken,!hasUncommittedPresentation else{return ""}
         return renderer.sync{$0.text(token:token)}
     }
+    public var debugLastForcedPaintRevision:Int? {renderer.sync{$0.lastForcedPaintRevision}}
+    public var debugSelectedText:String {
+        guard let token=committedToken else{return ""}
+        return renderer.sync{$0.selectedText(token:token) ?? ""}
+    }
     @objc public var benchmarkVisibleText:String {debugText}
     public func debugCount(_ selector:String)->Int {
         guard let token=committedToken,!hasUncommittedPresentation else{return 0}
@@ -1232,11 +1286,11 @@ private final class HTMLRendererExecutor {
     private func fireMouse(_ event:NSEvent,type:Int32,button:Int32) {
         guard let token=committedToken,!hasUncommittedPresentation else{return}
         let point=convert(event.locationInWindow,from:nil)
-        renderer.async { [weak self] state in
+        renderer.async(motionButton:type==0 ? button:nil) { [weak self] state in
             let result=state.mouse(type:type,point:point,button:button,token:token)
             DispatchQueue.main.async {
                 guard let self,let result else{return}
-                self.publish(result.paint,token:token)
+                if let paint=result.paint {self.publish(paint,token:token)}
                 self.commentHovered?(result.hoveredCommentID)
             }
         }

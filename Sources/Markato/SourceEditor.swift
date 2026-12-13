@@ -230,6 +230,8 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
     var sourceNavigationIntent:(()->Void)?
     private(set) var isScrolling=false
     private(set) var geometryRevision=0
+    private var lastViewportGeometry:Int?
+    private var lastViewportSize:NSSize = .zero
     private var changingLayout=false,localEdit=false
     private var proposedNativeEdit:(range:NSRange,replacement:String)?
     private var pendingEditViewport:(offset:Int,displacement:CGFloat,origin:CGFloat)?
@@ -843,7 +845,7 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
         let origin=min(end,max(0,scroll.contentView.bounds.minY+delta))
         scroll.contentView.scroll(to:NSPoint(x:0,y:origin))
         scroll.reflectScrolledClipView(scroll.contentView)
-        changingLayout=false;notifyViewport()
+        changingLayout=false;notifyViewport(scrolling:true)
     }
     func debugPrepareForUserScroll() {prepareForUserScroll()}
     /// Models an AppKit clip correction caused by active-caret/layout
@@ -1264,7 +1266,9 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
             guard range.length>0,NSMaxRange(range)<=document.source.count else{continue}
             manager.addTemporaryAttribute(.foregroundColor,value:NSColor.secondaryLabelColor,forCharacterRange:range)
         }
-        textView.needsDisplay=true
+        // TextKit invalidates temporary attribute changes itself. Forcing
+        // display of an offscreen margin also forces premature glyph layout.
+        if requested == nil {textView.needsDisplay=true}
     }
 
     /// Native selections can include a zero-width run after the last visible
@@ -1498,14 +1502,14 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
         guard let clip=scroll.contentView as? SourceClipView,
               let session=resizeSession,session.protectsViewport,
               abs(clip.bounds.minY-session.sourceOrigin)>0.5 else {
-            notifyViewport();return
+            notifyViewport(scrolling:true);return
         }
         traceResize("source.clipDrift")
         clip.setBoundsOrigin(NSPoint(x:clip.bounds.minX,y:session.sourceOrigin))
         scroll.reflectScrolledClipView(clip)
         notifyViewport()
     }
-    private func notifyViewport() {
+    private func notifyViewport(scrolling:Bool=false) {
         guard !changingLayout,!localEdit,nativeLayoutRevision==nil else{return}
         refineLayout(around:visibleSourceRange)
         // NSClipView minimizes invalidation when its origin changes. That is
@@ -1513,8 +1517,13 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
         // rows no longer describe the geometry now under the clip. Explicitly
         // repaint only the visible source rectangle so the displayed top and
         // the anchor used for resize synchronization cannot diverge.
-        let visible=textView.convert(scroll.contentView.bounds,from:canvas)
-        textView.setNeedsDisplay(visible)
+        let clip=scroll.contentView.bounds
+        if !scrolling || resizeSession != nil || dirtyRange != nil ||
+            lastViewportGeometry != geometryRevision || lastViewportSize != clip.size {
+            textView.setNeedsDisplay(textView.convert(clip,from:canvas))
+        }
+        lastViewportGeometry=geometryRevision
+        lastViewportSize=clip.size
         viewportChanged?(visibleSourceRange)
     }
     func textView(_ textView:NSTextView,shouldChangeTextIn range:NSRange,replacementString:String?)->Bool {
@@ -1699,6 +1708,5 @@ final class SourceEditor:NSView,NSTextViewDelegate,NSTextStorageDelegate,ScrollS
             }
             paintCommentSource(in:covered)
         }
-        textView.needsDisplay=true
     }
 }

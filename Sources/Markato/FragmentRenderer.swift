@@ -1206,11 +1206,12 @@ private struct PendingPreviewFrame {
     }
     private func moveClip(to origin:CGFloat) {
         guard committed != nil else{return}
-        CATransaction.begin();CATransaction.setDisableActions(true)
+        // A wheel event can arrive outside AppKit's display transaction.
+        // Committing here would synchronously draw once per event. Keep the
+        // logical position current and let AppKit combine draws for the frame.
         surface.scroll(to:origin)
         independentOrigin=origin
         updateScrollbar()
-        CATransaction.commit()
         updateCommentAnchor(closeIfMissing:false)
     }
     private func updateCommentAnchor(closeIfMissing:Bool) {

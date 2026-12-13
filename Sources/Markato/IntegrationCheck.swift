@@ -865,21 +865,23 @@ import PDFKit
         let regionSize=NSSize(width:max(1,preview.bounds.width-60),height:48)
         let before=capture(preview,rect:NSRect(
             x:20,y:headingY-regionSize.height/2,width:regionSize.width,height:regionSize.height))
-        var published=[NSPoint]()
+        var drawn=[CGFloat]()
         var settled:NSPoint?
-        preview.previewView.debugScrollPublished={published.append($0)}
+        // Cached scroll positions are published synchronously for each
+        // event. The visible draw must coalesce them to the last position.
+        preview.previewView.debugDidDraw={drawn.append(preview.debugPresentedOrigin)}
         preview.previewView.debugScrollSettled={settled=$0}
         for _ in 0..<40 {preview.debugScrollViewport(by:distance/40)}
         let expected=preview.visibleWebRange.lowerBound
         func awaitLatest(_ remaining:Int) {
             guard remaining>0 else {fail("Coalesced scroll did not publish its latest position: \(preview.debugGeometry())")}
-            guard settled.map({abs($0.y-expected)<0.01}) == true else {
+            guard !drawn.isEmpty,settled.map({abs($0.y-expected)<0.01}) == true else {
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.005){awaitLatest(remaining-1)};return
             }
-            preview.previewView.debugScrollPublished=nil
+            preview.previewView.debugDidDraw=nil
             preview.previewView.debugScrollSettled=nil
-            check(published.allSatisfy{abs($0.y-expected)<0.01},
-                "A superseded scroll bitmap was published during a coalesced scroll burst: \(published)")
+            check(drawn.allSatisfy{abs($0-preview.clipOrigin)<1},
+                "A superseded position was drawn during a coalesced scroll burst: \(drawn)")
             guard let afterY=preview.debugHeadingViewportY(containing:heading) else {
                 fail("Coalesced scroll lost its reference heading")
             }
@@ -1389,10 +1391,7 @@ import PDFKit
             controller.source.debugAlignViewport(at:insertion,
                 viewportY:controller.source.readingAnchorViewportY)
             controller.source.textView.setSelectedRange(NSRange(location:insertion,length:0))
-            let undo=document.undoManager,beginsUndoGroup=undo?.groupingLevel==0
-            if beginsUndoGroup {undo?.beginUndoGrouping()}
-            controller.source.textView.insertText(addition,replacementRange:NSRange(location:insertion,length:0))
-            if beginsUndoGroup {undo?.endUndoGrouping()}
+            insertAfterCommentCommand(addition,range:NSRange(location:insertion,length:0),in:controller,document:document)
             let editDestinationY=controller.source.editAnchorViewportY
             let revision=document.revision
             @MainActor func waitForDirectEdit(_ remaining:Int) {
@@ -1616,6 +1615,29 @@ import PDFKit
         }
         waitForMigration(1000)
     }
+    private static func verifyPreviewSelection(_ web:HTMLPreviewView,paragraph:String) {
+        guard let window=web.window,let rect=web.debugRect("p",containing:paragraph) else {
+            fail("Missing selection fixture")
+        }
+        func send(_ type:NSEvent.EventType,_ offset:CGFloat) {
+            let point=web.convert(NSPoint(x:rect.minX+offset,y:rect.midY),to:nil)
+            guard let event=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],
+                timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                context:nil,eventNumber:1,clickCount:1,pressure:1) else{fail("Missing selection event")}
+            switch type {
+            case .leftMouseDown:web.mouseDown(with:event)
+            case .leftMouseDragged:web.mouseDragged(with:event)
+            case .leftMouseUp:web.mouseUp(with:event)
+            default:fail("Unexpected selection event")
+            }
+        }
+        send(.leftMouseDown,1)
+        for offset in 2...120 {send(.leftMouseDragged,CGFloat(offset))}
+        send(.leftMouseUp,120)
+        let selected=web.debugSelectedText
+        check(selected==paragraph,"Preview selection ended at \(selected.debugDescription)")
+    }
+
     private static func verifyEmptyDocumentEdits(_ controller:EditorWindowController,document:MarkdownDocument) {
         let preview=controller.preview
         func wait(_ remaining:Int,_ ready:@escaping()->Bool,_ failure:String,_ completion:@escaping()->Void) {
@@ -1640,6 +1662,7 @@ import PDFKit
                     waitForText("Existing paragraph") {
                         @MainActor func typeNewParagraph(_ characters:[Character],_ index:Int=0) {
                             guard index<characters.count else {
+                                verifyPreviewSelection(preview.previewView,paragraph:String(characters))
                                 document.replace(NSRange(location:0,length:document.source.count),with:"")
                                 wait(500,{preview.lastRevision==document.revision && !preview.isShowingLoadingState &&
                                     preview.preparedFragmentCount==0 && preview.previewView.debugText.isEmpty},
@@ -1654,8 +1677,10 @@ import PDFKit
                             controller.source.textView.setSelectedRange(NSRange(location:document.source.count,length:0))
                             controller.source.textView.insertText(insertion,
                                 replacementRange:controller.source.textView.selectedRange())
-                            let expected=String(characters[0...index])
-                            let retained=index>0 ? String(characters[0..<index]):""
+                            // The source retains a trailing space even when
+                            // the rendered paragraph is byte-for-byte identical.
+                            let expected=String(characters[0...index]).trimmingCharacters(in:.whitespaces)
+                            let retained=String(characters[..<index]).trimmingCharacters(in:.whitespaces)
                             @MainActor func awaitCharacter(_ remaining:Int) {
                                 guard remaining>0 else {
                                     fail("New paragraph character \(index+1) did not commit: \(preview.debugGeometry())")
@@ -1668,6 +1693,9 @@ import PDFKit
                                         "New paragraph disappeared while character \(index+1) rendered: retained \(retained.debugDescription), got \(text.debugDescription)")
                                 }
                                 if preview.lastRevision==document.revision {
+                                    let forced=preview.previewView.debugLastForcedPaintRevision==document.revision
+                                    check(forced == (characters[index] != " "),
+                                        "Unexpected forced paint for \(expected.debugDescription) at index \(index)")
                                     check(text.contains(expected),
                                         "New paragraph disappeared after character \(index+1): expected \(expected.debugDescription), got \(text.debugDescription)")
                                     guard let rect=preview.previewView.debugRect("p",containing:expected) else {
@@ -1683,7 +1711,7 @@ import PDFKit
                             }
                             awaitCharacter(5000)
                         }
-                        typeNewParagraph(Array("zyx"))
+                        typeNewParagraph(Array("zyx next"))
                     }
                 }
             }
@@ -2657,6 +2685,16 @@ import PDFKit
         }
     }
 
+    // An async test callback can run after a comment command closed the
+    // current undo group but before AppKit receives another keyboard event.
+    private static func insertAfterCommentCommand(_ text:String,range:NSRange,
+                                                   in controller:EditorWindowController,document:MarkdownDocument) {
+        let undo=document.undoManager,beginsUndoGroup=undo?.groupingLevel==0
+        if beginsUndoGroup {undo?.beginUndoGrouping()}
+        controller.source.textView.insertText(text,replacementRange:range)
+        if beginsUndoGroup {undo?.endUndoGrouping()}
+    }
+
     private static func verifyComments(_ controller:EditorWindowController,document:MarkdownDocument) {
         controller.window?.setContentSize(commentsScreenshotOutput != nil
             ? NSSize(width:1400,height:820):NSSize(width:1760,height:1120))
@@ -2965,7 +3003,7 @@ import PDFKit
                                       anchorEdit.location<(controller.debugComments.first?.recordRange.location ?? 0),
                                     "Could not locate text inside the live comment anchor")
                                 controller.source.textView.setSelectedRange(anchorEdit)
-                                controller.source.textView.insertText("writer",replacementRange:anchorEdit)
+                                insertAfterCommentCommand("writer",range:anchorEdit,in:controller,document:document)
                                 func anchorAndRecordAreSynchronized(prefix:String?=nil)->Bool {
                                     guard let value=controller.debugComments.first,
                                           let range=value.anchorRange else{return false}
@@ -2985,7 +3023,7 @@ import PDFKit
                                             fail("Updated comment lost its source anchor")
                                         }
                                         controller.source.textView.setSelectedRange(NSRange(location:start,length:0))
-                                        controller.source.textView.insertText("New ",replacementRange:NSRange(location:start,length:0))
+                                        insertAfterCommentCommand("New ",range:NSRange(location:start,length:0),in:controller,document:document)
                                         waitForFirstPrefix(500);return
                                     }
                                     DispatchQueue.main.asyncAfter(deadline:.now()+0.01) {
@@ -2999,7 +3037,7 @@ import PDFKit
                                         // A second native transaction catches model/source
                                         // divergence left by a rewrite inside the first one.
                                         controller.source.textView.setSelectedRange(NSRange(location:start,length:0))
-                                        controller.source.textView.insertText("A",replacementRange:NSRange(location:start,length:0))
+                                        insertAfterCommentCommand("A",range:NSRange(location:start,length:0),in:controller,document:document)
                                         waitForSecondPrefix(500);return
                                     }
                                     DispatchQueue.main.asyncAfter(deadline:.now()+0.01) {
@@ -3346,7 +3384,9 @@ import PDFKit
                 fail("Missing preview paragraph before resize")
             }
             let startSize=window.contentLayoutRect.size
-            let targetSize=NSSize(width:startSize.width-190,height:startSize.height)
+            // Cross a real line break even when the passage still fits
+            // its original line count after a 95-point pane contraction.
+            let targetSize=NSSize(width:max(window.minSize.width,startSize.width-340),height:startSize.height)
             let steps=72
             var step=0,commitsDuringMotion=0,drawsOfCommittedFrames=0,awaitingCommittedDraw=false
             var heightsDuringMotion=[CGFloat]()
