@@ -194,7 +194,8 @@ public final class ComrakWorker: @unchecked Sendable {
                         : ""
                 } else {headingTitle=nil}
                 blocks.append(PreparedBlock(id:allocateBlockID(),kind:kind(record.kind),from:record.from,to:record.to,
-                    html:HTMLPayload(arena:arena,index:index),
+                    html:HTMLPayload(arena:arena,index:index,
+                        hasRawMarkup:record.has_raw_markup),
                     syntax:SyntaxPayload(arena:syntaxArena,range:record.span_start..<(record.span_start+record.span_count)),
                     headingTitle:headingTitle))
             }

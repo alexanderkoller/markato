@@ -114,6 +114,7 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         let range:NSRange
         var isRetry=false
     }
+    private var pendingAnchor:String?
     let source: SourceEditor
     let preview = PreviewPane(frame:.zero)
     let sidebar = SidebarPane(frame:.zero)
@@ -256,6 +257,13 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         NotificationCenter.default.addObserver(self,selector:#selector(contentResized(_:)),name:NSView.frameDidChangeNotification,object:content)
         NotificationCenter.default.addObserver(self,selector:#selector(applicationDidResignActive(_:)),
             name:NSApplication.didResignActiveNotification,object:NSApp)
+        preview.openLink={ [weak self] href in
+            Task { [weak self] in await self?.followLink(href) }
+        }
+        preview.describeLink={ [weak self] href in
+            guard let info=await self?.resolveLink(href) else{return nil}
+            return (info.description,info.action != nil)
+        }
         sidebar.activateHeading = { [weak self] id,focusSource in
             guard let self,let heading=self.preparedDocument.heading(id:id) else{return}
             self.source.reveal(heading.range.location,alignment:.readingAnchor)
@@ -306,6 +314,7 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         preview.presentationSettled = { [weak self] in
             guard let self,!self.isClosed,let document=self.document as? MarkdownDocument else{return}
             if self.openingRequested {self.showWindow(nil)}
+            self.flushPendingAnchor()
             // A settled render frees the renderer for the latest coalesced
             // viewport even during a gesture. PreviewPane keeps the landmark
             // map frozen while it prepares and atomically anchors the new window.
@@ -1457,5 +1466,105 @@ final class EditorWindowController: NSWindowController, NSSplitViewDelegate, NSS
         case #selector(performMarkdownCommand(_:)): return canPerformMarkdownCommand
         default:return true
         }
+    }
+}
+
+extension EditorWindowController {
+    private enum LinkAction {
+        case jump(String),markdown(URL,String?),external(URL),grant(URL)
+    }
+    private struct LinkInfo {
+        let description:String
+        let action:LinkAction?
+        init(_ text:String,_ action:LinkAction?=nil) {description=text;self.action=action}
+    }
+    private func resolveLink(_ href:String) async -> LinkInfo? {
+        if href.hasPrefix("markato-comment:") {return nil}
+        let prefix="markato-missing-image:"
+        let image=href.hasPrefix(prefix)
+        let raw=image ? String(href.dropFirst(prefix.count)):href
+        let link=DocumentLink(raw,document:markdownDocument.fileURL)
+        switch link {
+        case .unsupported:return LinkInfo("Unsupported link")
+        case .anchor(let name):
+            guard let target=preparedDocument.anchor(name) else{return LinkInfo("Heading not found · #"+name)}
+            return LinkInfo("↓ Jump to "+target.title,.jump(name))
+        case .external(let url):
+            return LinkInfo("↗ "+url.absoluteString,.external(url))
+        case .file(let url,let fragment):
+            let name=url.lastPathComponent
+            let markdown=markdownFilenameExtensions.contains(url.pathExtension.lowercased())
+            let existing=NSDocumentController.shared.document(for:url) as? MarkdownDocument
+            if existing==nil {
+                let status=await Task.detached(priority:.userInitiated) { () -> Int32 in
+                    if access(url.path,R_OK)==0 {return 0}
+                    return errno
+                }.value
+                if status==EACCES || status==EPERM {
+                    return LinkInfo("Grant folder access · "+name,.grant(url))
+                }
+                guard status==0 else{return LinkInfo("File not found · "+name)}
+            }
+            if image {return nil}
+            if markdown {
+                if let fragment,let other=existing?.windowControllers.first as? EditorWindowController,
+                   other.preparedDocument.revision==existing?.revision,other.preparedDocument.anchor(fragment)==nil {
+                    return LinkInfo("Heading not found · "+name+"#"+fragment)
+                }
+                return LinkInfo("Open "+name+(fragment.map{" → #"+$0} ?? ""),.markdown(url,fragment))
+            }
+            guard let type=UTType(filenameExtension:url.pathExtension),
+                  [UTType.pdf,.image,.plainText,.html,.audio,.movie].contains(where:{type.conforms(to:$0)}),
+                  !type.conforms(to:.script),!type.conforms(to:.executable) else{return LinkInfo("Unsupported file · "+name)}
+            var components=URLComponents(url:url,resolvingAgainstBaseURL:false)
+            components?.fragment=fragment
+            return LinkInfo("Open "+name,.external(components?.url ?? url))
+        }
+    }
+
+    private func followLink(_ href:String) async {
+        guard let info=await resolveLink(href),!isClosed,let action=info.action else{return}
+        switch action {
+        case .jump(let name):navigateToAnchor(name)
+        case .external(let url):NSWorkspace.shared.open(url)
+        case .markdown(let url,let fragment):
+            (NSApp.delegate as? AppDelegate)?.openMarkdownURL(url,origin:.inApplication) { opened in
+                guard opened,let fragment,let doc=NSDocumentController.shared.document(for:url),
+                      let controller=doc.windowControllers.first as? EditorWindowController else{return}
+                controller.navigateToAnchor(fragment)
+            }
+        case .grant(let url):
+            guard let window else{return}
+            let panel=NSOpenPanel()
+            panel.canChooseDirectories=true;panel.canChooseFiles=false
+            panel.directoryURL=markdownDocument.fileURL?.deletingLastPathComponent()
+            panel.message="Choose a folder containing \(url.lastPathComponent) to allow Markato to read it."
+            panel.prompt="Grant Access"
+            panel.beginSheetModal(for:window) { [weak self] response in
+                guard response == .OK,let self else{return}
+                self.preview.refreshAssets()
+                if !href.hasPrefix("markato-missing-image:"),FileManager.default.isReadableFile(atPath:url.path) {
+                    self.preview.openLink?(href)
+                }
+            }
+        }
+    }
+    private func navigateToAnchor(_ name:String) {
+        pendingAnchor=name
+        flushPendingAnchor()
+    }
+    private func flushPendingAnchor() {
+        guard let name=pendingAnchor,preparedDocument.revision==markdownDocument.revision,
+              preview.displayedDocumentRevision==markdownDocument.revision else{return}
+        pendingAnchor=nil
+        guard let target=preparedDocument.anchor(name) else {
+            guard let window else{return}
+            let alert=NSAlert()
+            alert.messageText="Heading not found"
+            alert.informativeText="This document has no destination for #"+name
+            alert.beginSheetModal(for:window)
+            return
+        }
+        source.reveal(target.offset,alignment:.readingAnchor)
     }
 }

@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     size_t id;
     uint8_t kind;
+    bool has_raw_markup;
     size_t from, to;
     size_t span_start, span_count;
     AstraComrakStringView html;

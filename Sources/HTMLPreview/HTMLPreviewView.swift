@@ -26,57 +26,43 @@ public enum HTMLPreviewResources {
 public final class HTMLAssetPreparer {
     private var dimensions=[URL:(width:Int,height:Int)?]()
     private let delayImages:Bool
-    public init(delayImages:Bool=false) {self.delayImages=delayImages}
+    private let placeholders:Bool
+    public init(delayImages:Bool=false,placeholders:Bool=false) {
+        self.delayImages=delayImages;self.placeholders=placeholders
+    }
     public func prepare(_ html:String,baseURL:URL?)->String {
-        guard let tags=try? NSRegularExpression(pattern:#"<img\b[^>]*>"#,options:[.caseInsensitive]),
-              let assets=try? NSRegularExpression(pattern:#"astra-asset://[^\"']+"#) else{return html}
+        guard html.range(of:"<img",options:[.caseInsensitive,.literal]) != nil else{return html}
         var result=html
-        let source=html as NSString
-        for tagMatch in tags.matches(in:html,range:NSRange(location:0,length:source.length)).reversed() {
-            let original=source.substring(with:tagMatch.range),originalNS=original as NSString
-            var prepared=original
-            var resolvedURL:URL?
-            if let asset=assets.firstMatch(in:original,range:NSRange(location:0,length:originalNS.length)) {
-                let token=originalNS.substring(with:asset.range).replacingOccurrences(of:"&amp;",with:"&")
-                if let components=URLComponents(string:token),
-                   let source=components.queryItems?.first(where:{$0.name=="source"})?.value,
-                   let url=URL(string:source,relativeTo:baseURL)?.absoluteURL {
-                    resolvedURL=url
-                    prepared=originalNS.replacingCharacters(in:asset.range,with:escapeAttribute(url.absoluteString))
-                }
-            } else if let source=imageSource(in:original) {
-                resolvedURL=URL(string:source,relativeTo:baseURL)?.absoluteURL
+        for tag in HTMLTag.matches(in:html).reversed() where tag.name=="img" {
+            guard let src=tag.attributes["src"] else{continue}
+            var value=src.value
+            if value.hasPrefix("astra-asset://"),
+               let source=URLComponents(string:value)?.queryItems?.first(where:{$0.name=="source"})?.value {
+                value=source
             }
-            if let url=resolvedURL,url.isFileURL,let size=imageDimensions(at:url),
-               let close=prepared.lastIndex(of:">") {
-                prepared.insert(contentsOf:dimensionAttributes(in:original,intrinsic:size),at:close)
+            guard !value.isEmpty,let url=URL(string:value,relativeTo:baseURL)?.absoluteURL else{continue}
+            let original=String(html[tag.range])
+            var prepared=String(html[tag.range.lowerBound..<src.range.lowerBound])
+            let resolved=escapeAttribute(url.absoluteString)
+            if placeholders,url.isFileURL,!FileManager.default.isReadableFile(atPath:url.path) {
+                let alt=tag.attributes["alt"]?.value ?? ""
+                let label=escapeAttribute(alt.isEmpty ? url.lastPathComponent:alt)
+                    .replacingOccurrences(of:"<",with:"&lt;")
+                result.replaceSubrange(tag.range,with:"<span data-missing-image=\"\(resolved)\">⚠ \(label)</span>")
+                continue
             }
-            if delayImages {prepared=deferImageSource(in:prepared)}
-            if let range=Range(tagMatch.range,in:result) {result.replaceSubrange(range,with:prepared)}
+            if delayImages && tag.attributes["data-astra-delayed-src"]==nil {
+                prepared += "src=\"\" data-astra-delayed-src=\"\(resolved)\""
+            } else {
+                prepared += "src=\"\(resolved)\""
+            }
+            prepared += html[src.range.upperBound..<tag.range.upperBound]
+            if url.isFileURL,let size=imageDimensions(at:url),let close=prepared.lastIndex(of:">") {
+                let position=prepared[..<close].last=="/" ? prepared.index(before:close):close
+                prepared.insert(contentsOf:dimensionAttributes(in:original,intrinsic:size),at:position)
+            }
+            result.replaceSubrange(tag.range,with:prepared)
         }
-        return result
-    }
-    private func imageSource(in tag:String)->String? {
-        guard let expression=try? NSRegularExpression(
-            pattern:#"\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"#,options:[.caseInsensitive]),
-              let match=expression.firstMatch(in:tag,range:NSRange(tag.startIndex...,in:tag)) else{return nil}
-        let capture=match.range(at:1).location != NSNotFound ? match.range(at:1):match.range(at:2)
-        guard let range=Range(capture,in:tag) else{return nil}
-        return String(tag[range]).replacingOccurrences(of:"&amp;",with:"&")
-    }
-    private func deferImageSource(in tag:String)->String {
-        guard tag.range(of:#"\bdata-astra-delayed-src\s*="#,
-                        options:[.regularExpression,.caseInsensitive]) == nil,
-              let expression=try? NSRegularExpression(
-                pattern:#"\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"#,
-                options:[.caseInsensitive]),
-              let match=expression.firstMatch(in:tag,range:NSRange(tag.startIndex...,in:tag)),
-              let range=Range(match.range,in:tag) else{return tag}
-        let capture=match.range(at:1).location != NSNotFound ? match.range(at:1):match.range(at:2)
-        guard let valueRange=Range(capture,in:tag) else{return tag}
-        let value=tag[valueRange].replacingOccurrences(of:"\"",with:"&quot;")
-        var result=tag
-        result.replaceSubrange(range,with:"src=\"\" data-astra-delayed-src=\"\(value)\"")
         return result
     }
     private func dimensionAttributes(in tag:String,intrinsic:(width:Int,height:Int))->String {
@@ -274,7 +260,7 @@ private final class HTMLRendererExecutor {
         init(sdkRoot:String,css:String,imageLoadDelay:TimeInterval,rendersAhead:Bool=true) {
             self.rendersAhead=rendersAhead
             self.imageLoadDelay=max(0,imageLoadDelay)
-            assets=HTMLAssetPreparer(delayImages:imageLoadDelay>0)
+            assets=HTMLAssetPreparer(delayImages:imageLoadDelay>0,placeholders:true)
             sdkRoot.withCString {root in css.withCString {style in
                 engine=astra_ul_surface_create(root,style,1,1,1)
             }}
@@ -735,7 +721,7 @@ private final class HTMLRendererExecutor {
             let run:(ThreadState)->Void
             let cancel:()->Void
         }
-        let condition=NSCondition()
+        let condition=Worker.shared.condition
         private var tasks=[QueuedTask]()
         private var measurementTasks=[MeasurementTask]()
         private var pendingScroll:ScrollWork?
@@ -748,69 +734,66 @@ private final class HTMLRendererExecutor {
         init(sdkRoot:String,css:String,imageLoadDelay:TimeInterval) {
             self.sdkRoot=sdkRoot;self.css=css;self.imageLoadDelay=imageLoadDelay
         }
-        func run() {
-            let renderer=ThreadState(sdkRoot:sdkRoot,css:css,imageLoadDelay:imageLoadDelay)
-            // Measurement has its own bounded DOM. It lives on the same
-            // Ultralight thread but can be replaced freely without disturbing
-            // the visible presentation or its delayed resources.
-            let measurer=ThreadState(sdkRoot:sdkRoot,css:css,imageLoadDelay:0,rendersAhead:false)
-            var activeScroll:ScrollWork?
-            var nextResourceTick=Date()
-            condition.lock();isReady=true;let callback=ready;condition.unlock()
-            if let callback {DispatchQueue.main.async(execute:callback)}
-            while true {
-                if activeScroll == nil,renderer.needsResourceTicks,Date()>=nextResourceTick {
-                    let frame=autoreleasepool(invoking:{timedResourceTick(renderer)})
-                    nextResourceTick=Date(timeIntervalSinceNow:1/60)
-                    if let frame {DispatchQueue.main.async { [weak self] in self?.resourceFrame?(frame) }}
-                    continue
+        // A queue owns one window's DOM, including any pending image loads.
+        // Only the worker touches these fields or releases the surface.
+        private var renderer:ThreadState?
+        private var activeScroll:ScrollWork?
+        private var nextScrollTick=Date.distantPast
+        private var nextResourceTick=Date.distantPast
+        var closed=false
+
+        /// Called under the worker condition. Execute the selected work unlocked.
+        func nextWork(now:Date,deadline:inout Date)->(()->Void)? {
+            if closed {return {self.renderer=nil}}
+            guard let renderer else {
+                return {
+                    self.renderer=ThreadState(sdkRoot:self.sdkRoot,css:self.css,imageLoadDelay:self.imageLoadDelay)
+                    self.condition.lock();self.isReady=true;let callback=self.ready;self.condition.unlock()
+                    if let callback {DispatchQueue.main.async(execute:callback)}
                 }
-                condition.lock()
-                while tasks.isEmpty,pendingScroll == nil,measurementTasks.isEmpty {
-                    if activeScroll != nil {
-                        _ = condition.wait(until:Date(timeIntervalSinceNow:1/240));break
-                    }
-                    if renderer.needsResourceTicks {_ = condition.wait(until:nextResourceTick);break}
-                    condition.wait()
-                }
-                let task=tasks.isEmpty ? nil:tasks.removeFirst()
-                // Once Ultralight has started a surface scroll, finish that
-                // bounded paint before applying another DOM position. New
-                // positions still coalesce to one latest value, but they must
-                // not continually restart the paint and starve publication.
-                let scroll=task == nil && activeScroll == nil ? pendingScroll:nil
-                if scroll != nil {pendingScroll=nil}
-                let measurement=task == nil && scroll == nil && activeScroll == nil &&
-                    !renderer.needsResourceTicks && !measurementTasks.isEmpty
-                    ? measurementTasks.removeFirst():nil
-                condition.unlock()
-                if let task {autoreleasepool {task.run(renderer)}}
-                else if let scroll {
-                    switch autoreleasepool(invoking:{renderer.beginScrollPaint(scroll.point,token:scroll.token)}) {
-                    case .ready(let result):finish(scroll,result:result);activeScroll=nil
-                    case .pending:
-                        activeScroll=scroll
-                        switch autoreleasepool(invoking:{renderer.continueScrollPaint(token:scroll.token)}) {
-                        case .pending: break
-                        case .ready(let result):
-                            finish(scroll,result:result);activeScroll=nil
-                        }
-                    }
-                }
-                else if let active=activeScroll {
-                    switch autoreleasepool(invoking:{renderer.continueScrollPaint(token:active.token)}) {
-                    case .pending: break
-                    case .ready(let result):
-                        finish(active,result:result);activeScroll=nil
-                    }
-                }
-                else if renderer.needsResourceTicks {
-                    let frame=autoreleasepool(invoking:{timedResourceTick(renderer)})
-                    nextResourceTick=Date(timeIntervalSinceNow:1/60)
-                    if let frame {DispatchQueue.main.async { [weak self] in self?.resourceFrame?(frame) }}
-                }
-                else if let measurement {autoreleasepool {measurement.run(measurer)}}
             }
+            if activeScroll==nil,renderer.needsResourceTicks {
+                if now>=nextResourceTick {
+                    return {
+                        let frame=self.timedResourceTick(renderer)
+                        self.nextResourceTick=Date(timeIntervalSinceNow:1/60)
+                        if let frame {DispatchQueue.main.async { [weak self] in self?.resourceFrame?(frame) }}
+                    }
+                }
+                deadline=min(deadline,nextResourceTick)
+            }
+            if !tasks.isEmpty {
+                let task=tasks.removeFirst()
+                return {task.run(renderer)}
+            }
+            // Finish a paint already in flight before applying the latest
+            // coalesced scroll position for this window.
+            if let active=activeScroll {
+                guard now>=nextScrollTick else{deadline=min(deadline,nextScrollTick);return nil}
+                return {self.continuePaint(active,on:renderer)}
+            }
+            if let scroll=pendingScroll {
+                pendingScroll=nil
+                return {
+                    switch renderer.beginScrollPaint(scroll.point,token:scroll.token) {
+                    case .ready(let result):self.finish(scroll,result:result)
+                    case .pending:self.continuePaint(scroll,on:renderer)
+                    }
+                }
+            }
+            return nil
+        }
+        private func continuePaint(_ scroll:ScrollWork,on renderer:ThreadState) {
+            switch renderer.continueScrollPaint(token:scroll.token) {
+            case .pending:
+                activeScroll=scroll;nextScrollTick=Date(timeIntervalSinceNow:1/240)
+            case .ready(let result):
+                activeScroll=nil;finish(scroll,result:result)
+            }
+        }
+        func nextMeasurement()->MeasurementTask? {
+            guard activeScroll==nil,renderer?.needsResourceTicks==false,!measurementTasks.isEmpty else{return nil}
+            return measurementTasks.removeFirst()
         }
         func enqueue(_ task:QueuedTask) {
             condition.lock()
@@ -891,11 +874,62 @@ private final class HTMLRendererExecutor {
 
     private let queue:QueueState
     private let presentationGate=QueueState.PresentationGate()
-    private let thread:Thread
+    /// Keep Ultralight on one thread. Rotate eligible windows after each
+    /// operation, giving visible work priority over background measurement.
+    private final class Worker {
+        static let shared=Worker()
+        let condition=NSCondition()
+        private var queues=[QueueState]()
+        private var measurer:ThreadState?
+
+        private init() {
+            let thread=Thread {self.run()}
+            thread.name="Astra HTML renderer";thread.qualityOfService = .userInitiated
+            thread.start()
+        }
+        func add(_ queue:QueueState) {
+            condition.lock();queues.append(queue);condition.signal();condition.unlock()
+        }
+        private func next()->()->Void {
+            condition.lock();defer{condition.unlock()}
+            while true {
+                var deadline=Date.distantFuture
+                let now=Date()
+                for (index,queue) in queues.enumerated() {
+                    if let work=queue.nextWork(now:now,deadline:&deadline) {
+                        queues.remove(at:index)
+                        if !queue.closed {queues.append(queue)}
+                        return work
+                    }
+                }
+                for (index,queue) in queues.enumerated() {
+                    if let measurement=queue.nextMeasurement() {
+                        queues.append(queues.remove(at:index))
+                        // Measurement never owns a visible presentation.
+                        return {
+                            if self.measurer==nil {
+                                self.measurer=ThreadState(sdkRoot:queue.sdkRoot,css:queue.css,
+                                    imageLoadDelay:0,rendersAhead:false)
+                            }
+                            measurement.run(self.measurer!)
+                        }
+                    }
+                }
+                if deadline == .distantFuture {condition.wait()}
+                else {_ = condition.wait(until:deadline)}
+            }
+        }
+        private func run() {
+            while true {autoreleasepool(invoking:next())}
+        }
+    }
+
     init(sdkRoot:String,css:String,imageLoadDelay:TimeInterval) {
-        let queue=QueueState(sdkRoot:sdkRoot,css:css,imageLoadDelay:imageLoadDelay);self.queue=queue
-        thread=Thread {queue.run()};thread.name="Astra HTML renderer";thread.qualityOfService = .userInitiated
-        thread.start()
+        queue=QueueState(sdkRoot:sdkRoot,css:css,imageLoadDelay:imageLoadDelay)
+        Worker.shared.add(queue)
+    }
+    deinit {
+        queue.condition.lock();queue.closed=true;queue.condition.signal();queue.condition.unlock()
     }
     var ready:(()->Void)? {
         get{queue.condition.lock();defer{queue.condition.unlock()};return queue.ready}
@@ -988,7 +1022,13 @@ private struct HorizontalWheel {
 @MainActor public final class HTMLPreviewView:NSView {
     public var verticalWheel:((NSEvent)->Void)?
     public var horizontalLineScroll:()->CGFloat={10}
-    public var openURL:((URL,NSRect)->Void)?
+    public var openLink:((String,NSRect)->Void)?
+    public var describeLink:((String) async -> (text:String,clickable:Bool)?)?
+    private var hoverTask:Task<Void,Never>?
+    private var annotation:NSTextField?
+    private var pointing=false
+    private var hoverGeneration=0
+    private var hoveredLink:(value:String,rect:NSRect)?
     public var engineReady:(()->Void)?
     public var resourceFrame:((HTMLPreviewFrame)->Void)?
     public var scrollApplied:((NSPoint)->Void)?
@@ -1001,7 +1041,6 @@ private struct HorizontalWheel {
     private var imageOffsetY:CGFloat=0
     private var frameAlignmentOffsetY:CGFloat=0
     private var pixels=Data()
-    private var baseURL:URL?
     private var committedToken:Int?
     private var committedGeometry:HTMLPreviewGeometry?
     private var requestedRevisions=[Int:Int]()
@@ -1023,8 +1062,6 @@ private struct HorizontalWheel {
     private var horizontalScheduled=false
     private var horizontalInFlight=0
     private var axisReset:DispatchWorkItem?
-    private static let processRenderer=HTMLRendererExecutor(
-        sdkRoot:sdkRoot.path,css:HTMLPreviewResources.stylesheet,imageLoadDelay:imageLoadDelay)
     private static let imageLoadDelay:TimeInterval = {
         if let value=ProcessInfo.processInfo.environment["ASTRA_IMAGE_LOAD_DELAY_SECONDS"].flatMap(Double.init) {
             return max(0,value)
@@ -1052,7 +1089,8 @@ private struct HorizontalWheel {
     public override var isFlipped:Bool {true}
     public override var acceptsFirstResponder:Bool {true}
     public override init(frame:NSRect) {
-        renderer=Self.processRenderer
+        renderer=HTMLRendererExecutor(sdkRoot:Self.sdkRoot.path,css:HTMLPreviewResources.stylesheet,
+            imageLoadDelay:Self.imageLoadDelay)
         super.init(frame:frame);wantsLayer=true;setAccessibilityLabel("Markdown preview")
         addTrackingArea(NSTrackingArea(rect:.zero,
             options:[.mouseMoved,.mouseEnteredAndExited,.activeInKeyWindow,.inVisibleRect],
@@ -1162,7 +1200,7 @@ private struct HorizontalWheel {
         preservedImageOffsetY:CGFloat=0) {
         if preservePixels {imageOffsetY=preservedImageOffsetY;bufferedOrigin=frame.scrollPoint.y+imageOffsetY}
         else {pixels=frame.pixels;image=frame.image;imageSize=frame.imageSize;imageOffsetY=0;bufferedOrigin=frame.scrollPoint.y}
-        baseURL=frame.baseURL
+        if committedToken != frame.token {clearLinkHover()}
         committedToken=frame.token;committedGeometry=frame.geometry;hasUncommittedPresentation=false;needsDisplay=true
         requestedRevisions=requestedRevisions.filter{$0.key>=frame.token}
     }
@@ -1182,6 +1220,7 @@ private struct HorizontalWheel {
         return renderer.sync{$0.rect(selector,containing:text,token:token)}
     }
     public func didPresentViewport(at point:NSPoint) {
+        if desiredScrollPoint != point {clearLinkHover()}
         desiredScrollPoint=point
         #if DEBUG
         let top=point.y-bufferedOrigin
@@ -1334,6 +1373,7 @@ private struct HorizontalWheel {
         }
     }
     public override func scrollWheel(with event:NSEvent) {
+        clearLinkHover()
         axisReset?.cancel();axisReset=nil
         if event.phase.contains(.began) {horizontalGesture=nil;horizontalWheel=HorizontalWheel()}
         let phased = !event.phase.isEmpty || !event.momentumPhase.isEmpty
@@ -1359,12 +1399,19 @@ private struct HorizontalWheel {
         flushHorizontal()
         guard let token=committedToken,!hasUncommittedPresentation else{return}
         let point=convert(event.locationInWindow,from:nil)
+        let offset=paintedOffsetY,hit=NSPoint(x:point.x,y:point.y-offset)
+        let hover=event.type == .mouseMoved && describeLink != nil
+        let generation=hoverGeneration
         renderer.async(motionButton:type==0 ? button:nil) { [weak self] state in
-            let result=state.mouse(type:type,point:point,button:button,token:token)
+            let result=state.mouse(type:type,point:hit,button:button,token:token)
+            let link=hover ? state.link(at:hit,token:token):nil
             DispatchQueue.main.async {
-                guard let self,let result else{return}
+                guard let self,let result,self.committedToken==token else{return}
                 if let paint=result.paint {self.publish(paint,token:token)}
                 self.commentHovered?(result.hoveredCommentID)
+                if hover,self.hoverGeneration==generation,!self.hasUncommittedPresentation {
+                    self.updateLinkHover(link.map{($0.0,$0.1.offsetBy(dx:0,dy:offset))},at:point)
+                }
             }
         }
     }
@@ -1375,22 +1422,76 @@ private struct HorizontalWheel {
             DispatchQueue.main.async {self?.publish(result,token:token)}
         }
     }
-    public override func mouseMoved(with event:NSEvent) {fireMouse(event,type:0,button:0)}
-    public override func mouseExited(with event:NSEvent) {fireMouse(event,type:0,button:0)}
-    public override func mouseDragged(with event:NSEvent) {fireMouse(event,type:0,button:1)}
-    public override func mouseDown(with event:NSEvent) {window?.makeFirstResponder(self);fireMouse(event,type:1,button:1)}
-    public override func mouseUp(with event:NSEvent) {
-        fireMouse(event,type:2,button:1)
+    private func clearLinkHover() {
+        hoverGeneration &+= 1
+        resetAnnotation()
+    }
+    private func resetAnnotation() {
+        hoveredLink=nil
+        hoverTask?.cancel();hoverTask=nil
+        annotation?.removeFromSuperview();annotation=nil
+        if pointing {NSCursor.arrow.set();pointing=false}
+    }
+    private func hitLink(_ point:NSPoint,completion:@escaping (String,NSRect)->Void) {
         guard let token=committedToken,!hasUncommittedPresentation else{return}
-        let point=convert(event.locationInWindow,from:nil)
+        let offset=paintedOffsetY
+        let hit=NSPoint(x:point.x,y:point.y-offset)
         renderer.async { [weak self] state in
-            let link=state.link(at:point,token:token)
+            let link=state.link(at:hit,token:token)
             DispatchQueue.main.async {
                 guard let self,let (value,anchor)=link,self.committedToken==token,
-                      let url=URL(string:value,relativeTo:self.baseURL)?.absoluteURL else{return}
-                self.openURL?(url,anchor)
+                      !self.hasUncommittedPresentation else{return}
+                completion(value,anchor.offsetBy(dx:0,dy:offset))
             }
         }
+    }
+    private final class LinkAnnotation:NSTextField {
+        override func hitTest(_ point:NSPoint)->NSView? {nil}
+    }
+    private func showAnnotation(_ text:String,at point:NSPoint,clickable:Bool) {
+        let label=LinkAnnotation(labelWithString:"  "+text+"  ")
+        label.font = .systemFont(ofSize:12,weight:.medium)
+        label.textColor=clickable ? .labelColor:.systemOrange
+        label.lineBreakMode = .byTruncatingMiddle
+        label.wantsLayer=true;label.layer?.cornerRadius=5
+        label.drawsBackground=true;label.backgroundColor = .windowBackgroundColor
+        label.layer?.borderWidth=1;label.layer?.borderColor=NSColor.separatorColor.cgColor
+        label.sizeToFit()
+        let visible=visibleRect,width=min(label.frame.width,visible.width),height=label.frame.height+4
+        let y=point.y+18+height<=visible.maxY ? point.y+18:point.y-height-8
+        label.frame=NSRect(x:max(visible.minX,min(point.x,visible.maxX-width)),y:y,width:width,height:height)
+        addSubview(label);annotation=label
+    }
+    #if DEBUG
+    public var debugAnnotation:String? {
+        guard let annotation,visibleRect.contains(annotation.frame),!annotation.isHiddenOrHasHiddenAncestor else{return nil}
+        return annotation.stringValue
+    }
+    #endif
+    private func updateLinkHover(_ link:(value:String,rect:NSRect)?,at point:NSPoint) {
+        // Motion is coalesced on the renderer thread. Keep the same hint and
+        // pending file lookup while the pointer moves within a single link.
+        guard hoveredLink?.value != link?.value || hoveredLink?.rect != link?.rect else{return}
+        resetAnnotation()
+        guard let link else{return}
+        hoveredLink=link
+        hoverTask=Task { [weak self] in
+            guard let info=await self?.describeLink?(link.value),!Task.isCancelled,let self else{return}
+            if info.clickable {NSCursor.pointingHand.set();self.pointing=true}
+            self.showAnnotation(info.text,at:point,clickable:info.clickable)
+        }
+    }
+    public override func mouseMoved(with event:NSEvent) {fireMouse(event,type:0,button:0)}
+    public override func mouseExited(with event:NSEvent) {clearLinkHover();fireMouse(event,type:0,button:0)}
+    public override func mouseDragged(with event:NSEvent) {clearLinkHover();fireMouse(event,type:0,button:1)}
+    public override func mouseDown(with event:NSEvent) {clearLinkHover();window?.makeFirstResponder(self);fireMouse(event,type:1,button:1)}
+    public override func mouseUp(with event:NSEvent) {
+        fireMouse(event,type:2,button:1)
+        activateLink(at:convert(event.locationInWindow,from:nil))
+    }
+    private func activateLink(at point:NSPoint) {
+        clearLinkHover()
+        hitLink(point) { [weak self] value,rect in self?.openLink?(value,rect) }
     }
     public override func rightMouseDown(with event:NSEvent) {
         fireMouse(event,type:1,button:3);NSMenu.popUpContextMenu(menu(for:event) ?? NSMenu(),with:event,for:self)

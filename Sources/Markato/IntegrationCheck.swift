@@ -211,6 +211,9 @@ import PDFKit
         if CommandLine.arguments.contains("--integration-highlighting") {
             verifyHighlighting(controller,document:document);return
         }
+        if CommandLine.arguments.contains("--integration-links") {
+            verifyLinks(controller,document:document);return
+        }
         if CommandLine.arguments.contains("--integration-horizontal-wheel") {
             verifyHorizontalWheel(controller,document:document);return
         }
@@ -3231,6 +3234,102 @@ import PDFKit
                     }
                 }
             }
+        }
+    }
+    private static func verifyLinks(_ controller:EditorWindowController,document:MarkdownDocument) {
+        let directory=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let legal=directory.appendingPathComponent("LEGAL.md")
+        let padding=String(repeating:"A paragraph to scroll past.\n\n",count:180)
+        let text="""
+        <p align="center">
+          <a href="#download">Download</a> · <a href="missing.md">Broken</a>
+          <img src=".github/readme/recipe.png" width="48" alt="Recipe">
+        </p>
+
+        \(padding)
+        ## Download
+
+        <a href="LEGAL.md#privacy-notice">Privacy</a> · <a href="#download">Again</a>
+
+        \(padding)
+        """
+        do {
+            let folder=directory.appendingPathComponent(".github/readme")
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:32,pixelsHigh:32,bitsPerSample:8,
+                samplesPerPixel:3,hasAlpha:false,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+            memset(bitmap.bitmapData!,0,bitmap.bytesPerRow*bitmap.pixelsHigh)
+            try bitmap.representation(using:.png,properties:[:])!.write(to:folder.appendingPathComponent("recipe.png"))
+            try (padding+"## Privacy Notice\n\n"+padding).write(to:legal,atomically:true,encoding:.utf8)
+            let file=directory.appendingPathComponent("README.md")
+            try text.write(to:file,atomically:true,encoding:.utf8)
+            document.fileURL=file
+            document.setInitialText(text)
+        } catch {fail(error.localizedDescription)}
+        let preview=controller.preview,web=preview.previewView
+        Task { @MainActor in
+            @MainActor func wait(_ label:String,_ ready:()->Bool) async {
+                for _ in 0..<500 {
+                    if ready() {return}
+                    try? await Task.sleep(for:.milliseconds(10))
+                }
+                fail("Timed out waiting for \(label), hover=\(web.debugAnnotation ?? "-"), \(preview.debugGeometry())")
+            }
+            @MainActor func point(_ title:String)->NSPoint {
+                guard let rect=web.debugRect("a",containing:title) else{fail("Missing link \(title)")}
+                return NSPoint(x:rect.midX,y:rect.midY+web.paintedOffsetY)
+            }
+            @MainActor func event(_ type:NSEvent.EventType,_ point:NSPoint)->NSEvent {
+                guard let window=web.window,let event=NSEvent.mouseEvent(with:type,
+                    location:web.convert(point,to:nil),modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                    windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:type == .mouseMoved ? 0:1,pressure:0)
+                    else{fail("Missing window")}
+                return event
+            }
+            @MainActor func motion(_ point:NSPoint) {web.mouseMoved(with:event(.mouseMoved,point))}
+            @MainActor func activate(_ point:NSPoint) {
+                web.mouseDown(with:event(.leftMouseDown,point))
+                web.mouseUp(with:event(.leftMouseUp,point))
+            }
+            await wait("local image pixels") {
+                guard preview.lastRevision==document.revision,!preview.hasPendingPresentation,
+                      let rect=web.debugRect("img"),rect.width==48,rect.height==48 else{return false}
+                return capture(web,rect:rect).inkRows.filter{$0>5}.count>35
+            }
+            motion(point("Broken"))
+            await wait("missing link annotation") {web.debugAnnotation?.contains("File not found")==true}
+            motion(point("Download"))
+            await wait("heading annotation") {web.debugAnnotation?.contains("Jump to Download")==true}
+            activate(point("Download"))
+            await wait("same-document jump") {
+                guard let y=preview.debugHeadingViewportY(containing:"Download") else{return false}
+                return y>=0 && y<preview.bounds.height && !preview.hasPendingPresentation
+            }
+            let privacy=point("Privacy")
+            motion(privacy)
+            await wait("file annotation") {web.debugAnnotation?.contains("LEGAL.md")==true}
+            for step in 0..<12 {
+                motion(NSPoint(x:privacy.x+CGFloat(step%3),y:privacy.y))
+                try? await Task.sleep(for:.milliseconds(25))
+                check(web.debugAnnotation?.contains("LEGAL.md")==true,"Moving within the link hid the annotation")
+            }
+            activate(privacy)
+            await wait("other document jump") {
+                guard let doc=NSDocumentController.shared.document(for:legal),
+                      let other=doc.windowControllers.first as? EditorWindowController,
+                      let y=other.preview.debugHeadingViewportY(containing:"Privacy Notice") else{return false}
+                return y>=0 && y<other.preview.bounds.height
+            }
+            check(web.debugRect("a",containing:"Privacy") != nil,"Opening a second window replaced the original DOM")
+            NSDocumentController.shared.document(for:legal)?.close()
+            controller.window?.makeKeyAndOrderFront(nil)
+            await wait("second document close") {NSDocumentController.shared.document(for:legal)==nil}
+            motion(privacy)
+            await wait("file annotation after close") {web.debugAnnotation?.contains("LEGAL.md")==true}
+            activate(privacy)
+            await wait("reopen linked document") {NSDocumentController.shared.document(for:legal) != nil}
+            try? FileManager.default.removeItem(at:directory)
+            print("LINK INTEGRATION PASSED");fflush(nil);_exit(EXIT_SUCCESS)
         }
     }
     private static func verifyHorizontalWheel(_ controller:EditorWindowController,document:MarkdownDocument) {

@@ -2,7 +2,7 @@ import AppKit
 import MarkdownCore
 import UniformTypeIdentifiers
 
-private let markdownFilenameExtensions:Set<String> = ["md","markdown","mdown","mkd"]
+let markdownFilenameExtensions:Set<String> = ["md","markdown","mdown","mkd"]
 
 enum DocumentOpenOrigin {
     case inApplication,external
@@ -411,7 +411,7 @@ func exportProfileRecording(_ path:UnsafePointer<CChar>) {
             present(error);completion(false)
         }
     }
-    private func openMarkdownURL(_ url:URL,origin:DocumentOpenOrigin,
+    func openMarkdownURL(_ url:URL,origin:DocumentOpenOrigin,
                                  completion:@escaping (Bool)->Void) {
         // External document requests retain AppKit's ordinary document-window
         // animation. In-app Open uses display:false so the window can be

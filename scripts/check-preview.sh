@@ -32,6 +32,7 @@ dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-s
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-render-ahead
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-scroll-throughput
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-preview-scroll
+dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-links
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-horizontal-wheel
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-preview-scrollbar
 dist/debug/Markato.app/Contents/MacOS/Markato --integration-test --integration-preview-rewrap

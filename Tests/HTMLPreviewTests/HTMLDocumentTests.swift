@@ -97,3 +97,27 @@ import Testing
     #expect(fixedHeight.contains("width=\"160\""))
     #expect(fixedHeight.contains("height='90'"))
 }
+
+@Test func rawImageSourcesResolveAgainstDocumentDirectory() {
+    let base=URL(fileURLWithPath:"/tmp/My Project",isDirectory:true)
+    let html="""
+    <p align="center">
+      <img src=".github/readme/recipe.png" width="250" alt="Recipe">
+      &nbsp;
+      <img data-src="keep" alt="A > B" SRC='.github/readme/library.png' width="250">
+      &nbsp;
+      <img src=.github/readme/plan.png width="250">
+      <img src="../a b.png?x=1&amp;y=2">
+    </p>
+    """
+    let result=HTMLAssetPreparer().prepare(html,baseURL:base)
+    for name in ["recipe","library","plan"] {
+        #expect(result.contains("src=\"file:///tmp/My%20Project/.github/readme/\(name).png\""))
+    }
+    #expect(result.contains("data-src=\"keep\" alt=\"A > B\""))
+    #expect(result.contains("src=\"file:///tmp/a%20b.png?x=1&amp;y=2\""))
+    #expect(result.components(separatedBy:"width=\"250\"").count==4)
+    let missing=HTMLAssetPreparer(placeholders:true).prepare("<img src='no.png' alt='Missing'>",baseURL:base)
+    #expect(missing.contains("data-missing-image=\"file:///tmp/My%20Project/no.png\""))
+    #expect(missing.contains("⚠ Missing"))
+}

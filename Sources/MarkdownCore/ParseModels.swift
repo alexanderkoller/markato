@@ -84,8 +84,12 @@ public struct HTMLPayload:@unchecked Sendable {
     private let arena:HTMLArena?
     private let index:Int
     private let eager:String?
-    public init(_ string:String) {arena=nil;index=0;eager=string}
-    public init(arena:HTMLArena,index:Int) {self.arena=arena;self.index=index;eager=nil}
+    let anchors:[String]
+    public init(_ string:String) {arena=nil;index=0;eager=string;anchors=HTMLTag.anchors(in:string)}
+    public init(arena:HTMLArena,index:Int,hasRawMarkup:Bool=false) {
+        self.arena=arena;self.index=index;eager=nil
+        anchors=hasRawMarkup ? HTMLTag.anchors(in:arena.string(at:index)):[]
+    }
     public var byteCount:Int {eager?.utf8.count ?? arena?.byteCount(at:index) ?? 0}
     public func string()->String {
         if let eager{return eager}

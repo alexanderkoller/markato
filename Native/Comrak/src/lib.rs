@@ -38,6 +38,7 @@ struct Span {
 
 struct Block {
     kind: u8,
+    has_raw_markup: bool,
     from: usize,
     to: usize,
     html: String,
@@ -64,6 +65,7 @@ pub struct StringView {
 pub struct BlockRecord {
     id: usize,
     kind: u8,
+    has_raw_markup: bool,
     from: usize,
     to: usize,
     span_start: usize,
@@ -168,6 +170,7 @@ fn parse_records(
         block_records.push(BlockRecord {
             id: index + 1,
             kind: block.kind,
+            has_raw_markup: block.has_raw_markup,
             from: base + block.from,
             to: base + block.to,
             span_start,
@@ -524,6 +527,7 @@ fn format_node(
                 bytes,
                 block: Block {
                     kind: block_kind(node),
+                    has_raw_markup: false,
                     from,
                     to,
                     html: String::new(),
@@ -531,6 +535,13 @@ fn format_node(
                     spans: vec![],
                 },
             });
+        }
+        // Preserve lazy HTML decoding for blocks with no author-supplied tags.
+        if matches!(
+            node.data().value,
+            NodeValue::HtmlBlock(_) | NodeValue::HtmlInline(_)
+        ) {
+            context.user.blocks.last_mut().unwrap().block.has_raw_markup = true;
         }
         context.user.observe(node);
         if matches!(node.data().value, NodeValue::Image(_)) {
@@ -656,6 +667,7 @@ fn parse_source(
                     from: index.utf16(position),
                     to: index.utf16(captured.bytes.start),
                     html: String::new(),
+                    has_raw_markup: false,
                     heading_title: String::new(),
                     spans: vec![],
                 });
@@ -670,6 +682,7 @@ fn parse_source(
             from: index.utf16(position),
             to: length,
             html: String::new(),
+            has_raw_markup: false,
             heading_title: String::new(),
             spans: vec![],
         });
@@ -680,6 +693,7 @@ fn parse_source(
             from: 0,
             to: length,
             html: String::new(),
+            has_raw_markup: false,
             heading_title: String::new(),
             spans: vec![],
         });

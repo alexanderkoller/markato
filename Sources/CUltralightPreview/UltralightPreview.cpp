@@ -649,8 +649,14 @@ bool astra_ul_surface_toggle_first_details(AstraULSurface* surface) {
 
 char* astra_ul_surface_link_at(AstraULSurface* surface, double x, double y) {
   if (!surface) return nullptr;
-  auto element = surface->document.elementFromPoint(x, y).closest("a[href]");
-  if (!element) return nullptr;
+  auto hit = surface->document.elementFromPoint(x, y);
+  auto element = hit.closest("a[href]");
+  if (!element) {
+    auto missing = hit.closest("[data-missing-image]");
+    if (!missing) return nullptr;
+    auto src = missing.getAttribute("data-missing-image");
+    return src ? copy_string("markato-missing-image:" + *src) : nullptr;
+  }
   auto href = element.getAttribute("href");
   return href ? copy_string(*href) : nullptr;
 }

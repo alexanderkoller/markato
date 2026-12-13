@@ -195,3 +195,13 @@ private func applying(_ change:PreparedBlockChange,to blocks:[PreparedBlock])->[
         #expect(currentText.length==baseText.length-value.range.length+value.insertedLength)
     }
 }
+
+@Test func rawHTMLAnchorsAreAvailableOutsideTheRenderedViewport() async throws {
+    let source="<div id=\"Start\">Welcome</div>\n\nText <a name='other'></a> here.\n\n`<a id='fake'>`\n"
+    let result=try await parse(ComrakWorker(),TextRope(source),1)
+    let doc=PreparedDocument()
+    doc.adopt(try #require(result.blocks),revision:1,length:source.utf16.count)
+    #expect(doc.anchor("Start")?.offset==0)
+    #expect(doc.anchor("other")?.offset==(source as NSString).range(of:"Text").location)
+    #expect(doc.anchor("fake")==nil)
+}

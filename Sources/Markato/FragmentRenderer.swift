@@ -195,7 +195,9 @@ private struct PendingPreviewFrame {
         guard followsIndependentViewport else{return nil}
         return preparedDocument?.sourceRange(previewTop:Double(independentOrigin),height:Double(bounds.height))
     }
-    var openAnchor:((String)->Void)?
+    var openLink:((String)->Void)?
+    var describeLink:((String) async -> (text:String,clickable:Bool)?)?
+    func refreshAssets() {requestPresentation()}
     var openComment:((String,NSView,NSRect)->Void)?
     var commentAnchorChanged:((NSRect?)->Void)?
     var fontSize:CGFloat=15 {didSet {if fontSize != oldValue {endScrollGesture();requestPresentation()}}}
@@ -380,14 +382,13 @@ private struct PendingPreviewFrame {
         view.scrollApplied={ [weak self] point in self?.surface.applyPaintedScroll(point.y) }
         view.verticalWheel={ [weak self] event in self?.handleVerticalScroll(event) }
         view.horizontalLineScroll={ [weak self] in self?.source?.verticalLineScroll ?? 10 }
-        view.openURL={ [weak self,weak view] url,anchor in
-            if url.scheme?.lowercased()=="markato-comment" {
-                let prefix="markato-comment:"
-                let value=url.absoluteString.hasPrefix(prefix) ? String(url.absoluteString.dropFirst(prefix.count)):url.absoluteString
-                guard let view else{return}
+        view.describeLink={ [weak self] value in await self?.describeLink?(value) }
+        view.openLink={ [weak self,weak view] href,anchor in
+            let prefix="markato-comment:"
+            if href.hasPrefix(prefix),let view {
+                let value=String(href.dropFirst(prefix.count))
                 self?.openComment?(value.removingPercentEncoding ?? value,view,anchor)
-            } else if let fragment=url.fragment {self?.openAnchor?(fragment)}
-            else if ["http","https","mailto"].contains(url.scheme?.lowercased() ?? "") {NSWorkspace.shared.open(url)}
+            } else {self?.openLink?(href)}
         }
     }
     required init?(coder:NSCoder) {fatalError()}

@@ -163,6 +163,43 @@ public final class PreparedDocument {
     /// Changes only when the outline's identities, titles, levels, or order
     /// change. Coordinate-only edits are resolved lazily from the block tree.
     public private(set) var outlineGeneration=0
+    private var slugGeneration = -1
+    private var slugs=[String:BlockID]()
+    private var explicitAnchors=[String:Set<BlockID>]()
+
+    private func indexAnchors(_ block:PreparedBlock) {
+        for name in block.html?.anchors ?? [] {explicitAnchors[name,default:[]].insert(block.id)}
+    }
+
+    /// Retain block identities across coordinate shifts. Only rebuild slugs on
+    /// demand after outline changes, since duplicate suffixes depend on order.
+    public func anchor(_ name:String)->(offset:Int,title:String)? {
+        if name.isEmpty {return (0,"Top")}
+        if let candidates=explicitAnchors[name] {
+            let offsets=candidates.compactMap { id -> Int? in
+                guard let node=nodes[id] else{return nil}
+                materialize(node);return node.block.from
+            }
+            if let first=offsets.min() {return (first,name)}
+        }
+        if slugGeneration != outlineGeneration {
+            slugs.removeAll(keepingCapacity:true)
+            var suffix=[String:Int]()
+            for heading in headings {
+                let base=DocumentLink.slug(heading.title)
+                var key=base
+                while slugs[key] != nil {
+                    suffix[base,default:0]+=1
+                    key=base+"-"+String(suffix[base]!)
+                }
+                slugs[key]=heading.id
+            }
+            slugGeneration=outlineGeneration
+        }
+        guard let id=slugs[name.lowercased()],let target=heading(id:id) else{return nil}
+        return (target.range.location,target.title)
+    }
+
     public var headings:[DocumentHeading] {
         var result=[DocumentHeading]()
         result.reserveCapacity(root?.headingCount ?? 0)
@@ -357,6 +394,7 @@ public final class PreparedDocument {
         let previous=nodes
         let previousSyntax=syntax
         self.revision=revision;self.length=length;self.hasReferences=hasReferences;syntax.removeAll(keepingCapacity:true)
+        explicitAnchors.removeAll(keepingCapacity:true)
         nodes.removeAll(keepingCapacity:true)
         var items=[BlockNode]();items.reserveCapacity(blocks.count)
         var start=0
@@ -387,6 +425,7 @@ public final class PreparedDocument {
                     if to>from {syntax.append(SyntaxPage(range:NSRange(location:from,length:to-from),records:page.records,shift:page.shift+delta))}
                 }
             }
+            indexAnchors(n.block)
             nodes[block.id]=n;items.append(n);start=block.to
         }
         root=build(items,0,items.count)
@@ -434,8 +473,14 @@ public final class PreparedDocument {
             }
             node.update();inserted.append(node);previousTo=block.to
         }
-        for item in removedItems {nodes.removeValue(forKey:item.block.id)}
-        for item in inserted {nodes[item.block.id]=item}
+        for item in removedItems {
+            nodes.removeValue(forKey:item.block.id)
+            for name in item.block.html?.anchors ?? [] {
+                explicitAnchors[name]?.remove(item.block.id)
+                if explicitAnchors[name]?.isEmpty==true {explicitAnchors[name]=nil}
+            }
+        }
+        for item in inserted {nodes[item.block.id]=item;indexAnchors(item.block)}
         let middle=build(inserted,0,inserted.count)
         root=append(append(prefix,middle),suffix);root?.parent=nil
         self.revision=revision;self.length=length
